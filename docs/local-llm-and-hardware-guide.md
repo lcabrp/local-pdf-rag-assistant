@@ -15,8 +15,8 @@ This document summarizes the complete **`local-pdf-rag-assistant`** architecture
    - **Optional Pre-Stage:** **Expand query (Multi-Query)** (`expand_query()`) generates 2 alternative queries (paraphrase + concept/solution query) to bridge vocabulary gaps before search.
    - **Stage 1:** Dense FAISS (`candidate_k=50`) + Lexical Okapi BM25 with light inflection stemming (`candidate_k=50` via `src/pdf_rag/hybrid_search.py`).
    - **Stage 2:** Scale-invariant **Reciprocal Rank Fusion (`rrf_k=60`)**.
-   - **Stage 3:** Deduplicated Parent expansion (`rerank_candidates=15` unique 1,500-char windows).
-   - **Stage 4:** Local GPU **Cross-Encoder Reranking** (`cross-encoder/ms-marco-MiniLM-L-6-v2`, max-scoring across any Multi-Query variants) $\to$ **top 4 parents**.
+   - **Stage 3:** Deduplicated Parent expansion (`rerank_candidates=15` unique 1,500-char windows, pooled round-robin across variants when Multi-Query is enabled).
+   - **Stage 4:** Local GPU **MaxP Cross-Encoder Reranking** (`cross-encoder/ms-marco-MiniLM-L-6-v2`, scoring focused ~250-char child spans across all query variants and taking each parent's max score) $\to$ **top 4 parents**.
 3. **Grounding, Inspection & Evaluation (`src/pdf_rag/app.py`, `scripts/eval_retrieval.py`):**
    - **Fast Unchanged-Folder Load:** Checks MD5 file hashes *before* PyMuPDF parsing so unchanged directories skip PDF extraction completely.
    - **Documents only (refuse if not found):** Defaults to `True` so the app refuses to guess from general LLM weights when no PDF passage matches.
@@ -51,15 +51,25 @@ That leaves roughly **~2.4 GB free on a 4 GB A1000**, **~4.4 GB free on a 6 GB A
 
 ## 3. Advised Liquid AI (LFM) & Fallback Models
 
-### Recommended Models
+### Recommended Models by Hardware Tier
 
-| Model | Pull Command | Approx. Size | Target GPUs | Notes & Test Results |
-| :--- | :--- | :---: | :--- | :--- |
-| **`LiquidAI/lfm2.5-2.6b`** *(Recommended)* | `ollama pull LiquidAI/lfm2.5-2.6b` | **~1.6–2.0 GB** | **A1000 (4 GB), A2000 (6 GB), 2000 (8 GB)** | **Tested on 11 PDFs:** 100% GPU residency, 90–100% confidence on grounded answers, accurate page citations, and clean refusals when topics were absent. |
-| **`hf.co/LiquidAI/LFM3-1.7B-GGUF`** | `ollama pull hf.co/LiquidAI/LFM3-1.7B-GGUF` | **~1.1–1.3 GB** | **A1000 (4 GB), A2000 (6 GB), 2000 (8 GB)** | Newer **LFM3** tri-hybrid architecture (gated convolutions + sliding-window + global attention, 256K context) built for local agents and instruction following. |
-| **`hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF`** | `ollama pull hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF` | **< 1.0 GB** | **4 GB A1000** *(tightest budget)* | Non-thinking Instruct variant of LFM2.5-1.2B. Good ultra-light fallback if a 4 GB laptop has heavy display/browser VRAM usage. |
-| **`hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M`** | `ollama pull hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M` | **~4.8–5.0 GB** | **8 GB RTX 2000 / A4000** | 8.3B Mixture-of-Experts (only **1.5B active** params per token). Fast inference with 8B-class knowledge. *Requires Ollama v0.17.1+ for `lfm2moe` tensor mapping.* |
-| **`gemma4:e4b-it-qat`** | `ollama pull gemma4:e4b-it-qat` | **6.1 GB** | **8 GB+** *(borderline with PyTorch)* | Strong 4B QAT model, but sits close to the 8 GB ceiling alongside PyTorch (~0.81 GB). May trigger CPU-spill fallback depending on Windows VRAM usage. |
+| Hardware Tier | Recommended Model | Pull Command | Approx. Size | Why This Tier |
+| :--- | :--- | :--- | :---: | :--- |
+| **8 GB GPU (`RTX A4000`, `RTX 2000`)** | **`hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M`** *(Primary)* | `ollama pull hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M` | **~4.9 GB** | 8.3B MoE (**1.5B active**/token). Best multi-passage reasoning and exact citations across 4 full parent windows. *Requires Ollama v0.17.1+.* |
+| **4 GB–6 GB GPU (`RTX A1000`, `RTX A2000`)** | **`LiquidAI/lfm2.5-2.6b`** *(Primary)* | `ollama pull LiquidAI/lfm2.5-2.6b` | **~1.7 GB** | Fits 100% in VRAM alongside PyTorch (`~0.81 GB`) with fast warm latency (~3 s) and clean grounded refusals. Uses `max_parents=3` + score-gap pruning in auto/compact mode. |
+| **CPU-Only Laptop / Tight 4 GB GPU** | **`LiquidAI/lfm2.5-2.6b`** or **`hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF`** | `ollama pull hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF` | **< 1.0–1.7 GB** | Compact non-thinking Liquid models stay fast enough on modern laptop CPUs (16 GB+ system RAM) and tight 4 GB GPUs. When no CUDA GPU is detected, the CPU-spill guard automatically stands down so CPU-only laptops run 100% locally without an API key. |
+| **6 GB+ Secondary** | `hf.co/LiquidAI/LFM3-1.7B-GGUF` | `ollama pull hf.co/LiquidAI/LFM3-1.7B-GGUF` | ~1.1 GB | Compact LFM3 fallback, though `lfm2.5-2.6b` outperformed it on Pandas code extraction. |
+| **8 GB Borderline** | `gemma4:e4b-it-qat` | `ollama pull gemma4:e4b-it-qat` | ~6.1 GB | Strong 4B QAT model, but close to the 8 GB ceiling once PyTorch (~0.81 GB) + KV cache are loaded. |
+
+### Automatic Hardware Selection (`OLLAMA_MODEL=auto`)
+You do **not** have to manually change `.env` between laptops if `OLLAMA_MODEL=auto` (the default in `.env.example`):
+1. `LocalFirstLLMClient.resolve_ollama_model()` reads your CUDA GPU's total VRAM (`detect_gpu_vram_gb()`) and inspects locally installed Ollama models (`GET /api/tags`).
+2. **8 GB+ GPUs (`>= 7.5 GB`):** Picks `hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M` if pulled, otherwise falls back down the preference list to `LiquidAI/lfm2.5-2.6b`.
+3. **4 GB–6 GB GPUs (A1000 / A2000) & CPU-Only Laptops:** Automatically skips 8B models and picks `LiquidAI/lfm2.5-2.6b` (or `LFM2.5-1.2B-Instruct`).
+4. **Automatic GPU-Spill Guard (`_should_enforce_gpu_only()`):** On CUDA machines, `/api/ps` verifies `size_vram >= 99% * size` so an oversized model falls back instead of crawling on CPU; on CPU-only laptops (no CUDA GPU), the guard automatically allows CPU execution so compact Liquid models run completely offline with zero `OPENAI_API_KEY`. Override anytime with `OLLAMA_REQUIRE_GPU_ONLY=true|false`.
+5. **Adaptive Context & Citation Hardening for Compact Models (`<= 3.5B`):**
+   - `recommended_max_parents()` drops the prompt context from **4** to **3** passages for compact models (`<= 3.5B`), and `rerank_parent_contexts()` prunes weak trailing passages (`min_rerank_score=0.0`, `max_score_drop=3.0`) so off-topic distractors don't confuse a 2.6B model.
+   - Prompts wrap each passage with explicit `=== Passage [pos] === ... === End Passage [pos] ===` tags + MaxP `Key excerpt:` hints, run with greedy decoding (`temperature=0.0`), and cross-check any returned verbatim `"quote"` in `_resolve_sources()` to deterministically correct miscounted bracket labels.
 
 ### Models to Avoid for This Pipeline
 
@@ -74,7 +84,17 @@ That leaves roughly **~2.4 GB free on a 4 GB A1000**, **~4.4 GB free on a 6 GB A
 
 Copy `.env.example` to `.env` and configure the target model for the laptop you are testing on.
 
-### A. 4 GB / 6 GB / 8 GB Laptops (Recommended Default — Liquid 2.6B)
+### A. Recommended Portable Default (All Laptops — `auto`)
+```env
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=auto
+
+# Cloud fallback (only called if Ollama is offline or spills to CPU)
+OPENAI_API_KEY=your_openai_api_key_here
+OPENAI_MODEL=gpt-6-luna
+```
+
+### B. Pin 4 GB / 6 GB Laptops Explicitly (Liquid 2.6B)
 ```env
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=LiquidAI/lfm2.5-2.6b
@@ -84,7 +104,7 @@ OPENAI_API_KEY=your_openai_api_key_here
 OPENAI_MODEL=gpt-6-luna
 ```
 
-### B. Ultra-Low-VRAM 4 GB Laptop (Liquid 1.2B Instruct)
+### C. Ultra-Low-VRAM 4 GB Laptop (Liquid 1.2B Instruct)
 ```env
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF
@@ -93,7 +113,7 @@ OPENAI_API_KEY=your_openai_api_key_here
 OPENAI_MODEL=gpt-6-luna
 ```
 
-### C. 8 GB Laptop MoE Option (Liquid 8B-A1B)
+### D. Pin 8 GB Laptop MoE Explicitly (Liquid 8B-A1B)
 ```env
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M
@@ -102,14 +122,15 @@ OPENAI_API_KEY=your_openai_api_key_here
 OPENAI_MODEL=gpt-6-luna
 ```
 
-### D. 100% Offline Mode (No Cloud Key)
+### E. 100% Offline Mode (No Cloud Key)
 Omit `OPENAI_API_KEY` (or leave it unset). As long as Ollama is running and the model fits 100% in VRAM, `LocalFirstLLMClient` never instantiates the OpenAI client.
 
 ---
 
-## 5. Live Benchmark Results & Takeaways (11-PDF Corpus, 8 GB RTX A4000)
+## 5. Live Benchmark Results & Takeaways (RTX A4000 Laptop)
 
-All three Liquid AI models were benchmarked side-by-side on the exact same retrieved parent passages (`50 -> 15 -> 4` + light stemming) across 3 queries (2 grounded Python/Pandas questions, 1 out-of-scope Kubernetes refusal):
+### Initial Model Sweep (11-PDF Corpus, Fixed 4-Passage Context)
+All three Liquid AI models were benchmarked side-by-side on the same retrieved parent passages across 3 queries (2 grounded Python/Pandas questions, 1 out-of-scope Kubernetes refusal):
 
 | Model | VRAM Used | Warm Latency | Q1 (Set Duplicates) | Q2 (Pandas `read_csv`) | Q3 (Kubernetes Refusal) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -117,11 +138,12 @@ All three Liquid AI models were benchmarked side-by-side on the exact same retri
 | **`LiquidAI/lfm2.5-2.6b`** | **1.70 GB** (100% GPU) | **2.9–3.1 s** *(5.0 s cold)* | **90%** `['[2]']` *(Accurate)* | **90%** `['[1]', '[2]']` *(Accurate)* | 0% `[]` *(Clean refusal)* |
 | **`hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M`** | **4.90 GB** (100% GPU) | 3.9–5.8 s *(29.1 s cold)* | **100%** `['[1]']` *(Crisp)* | **100%** `[3]` *(Crisp)* | 0% `[]` *(Clean refusal)* |
 
+### Post-Hardening Verification (15-PDF Corpus w/ `auto` Nemotron OCR)
+After adding MaxP child-span reranking, `max_parents=3` + score-gap pruning, `Key excerpt:` highlighting, and quote-verified citations, **`LiquidAI/lfm2.5-2.6b`** solved the exact list-deduplication query cleanly in both Single-Query and Multi-Query mode (**90%** confidence, `The Quick Python Book.pdf, page 86`).
+
 ### Key Takeaways
-1. **Best Overall Across All Target Laptops (4 GB / 6 GB / 8 GB): `LiquidAI/lfm2.5-2.6b`**
-   - Uses only **1.70 GB VRAM**, has the fastest warm response time (**~3.0 s**), and scored **3/3** on grounded accuracy and refusals. Safe for **A1000 (4 GB)**, **A2000 (6 GB)**, and **2000/A4000 (8 GB)**.
-2. **Best Quality on 8 GB Laptops: `hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M`**
-   - Uses **4.90 GB VRAM** (100% GPU on 8 GB, too large for 4 GB A1000 and tight on 6 GB A2000).
-   - Delivered `100%` confidence, crisp answers, and single-source citations (`[1]` and `[3]`).
-3. **Skip `hf.co/LiquidAI/LFM3-1.7B-GGUF` when `lfm2.5-2.6b` fits:**
-   - Although `LFM3-1.7B` uses only 1.09 GB, it missed `pd.read_csv("Cars.csv")` in Passage `[2]`/`[3]`, whereas `lfm2.5-2.6b` costs only +0.61 GB and answered all 3 reliably.
+1. **Use `OLLAMA_MODEL=auto` across all hardware tiers:**
+   - **8 GB GPUs (`RTX A4000 / RTX 2000`):** Picks **`hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M`** (~4.90 GB VRAM, `100%` confidence and highest multi-passage accuracy).
+   - **4 GB–6 GB GPUs (`A1000 / A2000`) & CPU-Only Laptops:** Picks **`LiquidAI/lfm2.5-2.6b`** (~1.70 GB, fast even on CPU-only systems, and uses `max_parents=3` + score-gap pruning + `Key excerpt:` + quote verification).
+2. **Skip `hf.co/LiquidAI/LFM3-1.7B-GGUF` when `lfm2.5-2.6b` fits:**
+   - Although `LFM3-1.7B` uses only 1.09 GB, it missed `pd.read_csv("Cars.csv")` in Passage `[2]`/`[3]`, whereas `lfm2.5-2.6b` costs only +0.61 GB and answered reliably.

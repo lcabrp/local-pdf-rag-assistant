@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import unittest
 
+import numpy as np
+
+from pdf_rag.database_builder import DatabaseBuilder
 from pdf_rag.hybrid_search import BM25Index, reciprocal_rank_fusion, tokenize_for_bm25
 
 
@@ -67,6 +70,164 @@ class TestHybridSearchAndReranking(unittest.TestCase):
         self.assertEqual(
             len(fused), len(set(fused)), "Fused list must not contain duplicates"
         )
+
+    def test_multi_query_round_robin_prevents_concept_query_outvoting(self) -> None:
+        """Concept query's top hit must reach the Cross-Encoder even if original + paraphrase agree."""
+        db = object.__new__(DatabaseBuilder)
+        db.parent_store = {
+            1: {"source": "book.pdf", "page": 1, "text": "generic list 1"},
+            2: {"source": "book.pdf", "page": 2, "text": "generic list 2"},
+            3: {"source": "book.pdf", "page": 3, "text": "generic list 3"},
+            4: {"source": "book.pdf", "page": 4, "text": "generic list 4"},
+            5: {"source": "book.pdf", "page": 5, "text": "generic list 5"},
+            99: {
+                "source": "book.pdf",
+                "page": 86,
+                "text": "use set() to remove duplicates",
+            },
+        }
+        # Child chunk i maps directly to parent_id (1..5 -> idx 0..4, 99 -> idx 5)
+        db.child_chunks = [p["text"] for p in db.parent_store.values()]
+        db.child_metadata = [{"parent_id": pid} for pid in db.parent_store]
+
+        def fake_hybrid(query: str, candidate_k: int = 50):
+            if "set" in query:
+                return None, np.asarray([[5, 0, 1, 2, 3]], dtype=np.int64)
+            return None, np.asarray([[0, 1, 2, 3, 4]], dtype=np.int64)
+
+        seen_candidates: list[dict] = []
+
+        def fake_rerank(query, parent_contexts, max_parents=3, extra_queries=None):
+            seen_candidates.extend(parent_contexts)
+            return parent_contexts[:max_parents]
+
+        db.hybrid_search_index = fake_hybrid  # type: ignore[method-assign]
+        db.rerank_parent_contexts = fake_rerank  # type: ignore[method-assign]
+
+        matched_children, _top = db.retrieve_for_query(
+            "remove duplicates from list",
+            candidate_k=5,
+            rerank_candidates=4,
+            max_parents=3,
+            extra_queries=[
+                "eliminate duplicate entries in list",
+                "remove duplicates using set",
+            ],
+        )
+
+        self.assertTrue(matched_children)
+        pages_sent_to_reranker = [p["page"] for p in seen_candidates]
+        self.assertIn(86, pages_sent_to_reranker)
+
+    def test_rerank_parent_contexts_uses_maxp_child_scoring(self) -> None:
+        """MaxP scoring must rank a focused child hit above false co-occurrence across distant spans."""
+        db = object.__new__(DatabaseBuilder)
+
+        class FakeReranker:
+            def predict(self, pairs, show_progress_bar=False):
+                scores = []
+                for _q, span in pairs:
+                    lower = span.lower()
+                    has_remove = "remove" in lower or "removed" in lower
+                    has_dup = "duplicate" in lower or "duplicates" in lower
+                    scores.append(10.0 if (has_remove and has_dup) else 1.0)
+                return scores
+
+        filler = " ".join(
+            [
+                "Python sequences support indexing, slicing, concatenation, and shallow copies."
+            ]
+            * 10
+        )
+        distractor = {
+            "source": "distractor.pdf",
+            "page": 475,
+            "text": (
+                "The del statement and remove() method remove values from a list. "
+                + filler
+                + " Only copy.deepcopy() will duplicate any lists inside the list."
+            ),
+        }
+        true_answer = {
+            "source": "quick_python.pdf",
+            "page": 86,
+            "text": (
+                filler[:400]
+                + " When a sequence is made into a set, duplicates are removed automatically. "
+                + filler[:400]
+            ),
+        }
+
+        db.reranker_model_name = "fake"
+        db._reranker_load_failed = False
+        db._get_reranker = lambda: FakeReranker()  # type: ignore[method-assign]
+
+        ranked = db.rerank_parent_contexts(
+            "How to remove duplicates from a list in Python?",
+            [distractor, true_answer],
+            max_parents=1,
+        )
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(ranked[0]["source"], "quick_python.pdf")
+        self.assertEqual(ranked[0]["page"], 86)
+
+    def test_rerank_score_gap_pruning_and_matched_span(self) -> None:
+        """Score-gap pruning drops weak distractors and attaches matched_span without mutating input."""
+        db = object.__new__(DatabaseBuilder)
+
+        class FakeReranker:
+            def predict(self, pairs, show_progress_bar=False):
+                scores = []
+                for _q, span in pairs:
+                    lower = span.lower()
+                    if "duplicates are removed" in lower:
+                        scores.append(6.0)
+                    elif "list comprehension" in lower:
+                        scores.append(4.0)
+                    elif "negative outlier" in lower:
+                        scores.append(-1.0)
+                    else:
+                        scores.append(1.0)
+                return scores
+
+        strong = {
+            "source": "strong.pdf",
+            "page": 86,
+            "text": "When a sequence is made into a set, duplicates are removed cleanly.",
+        }
+        mid = {
+            "source": "mid.pdf",
+            "page": 132,
+            "text": "Use a list comprehension to filter specific items out.",
+        }
+        weak_drop = {
+            "source": "drop.pdf",
+            "page": 20,
+            "text": "General unrelated introduction covering Python syntax basics only.",
+        }
+        weak_neg = {
+            "source": "neg.pdf",
+            "page": 5,
+            "text": "A negative outlier chunk with no useful details at all.",
+        }
+
+        db.reranker_model_name = "fake"
+        db._reranker_load_failed = False
+        db._get_reranker = lambda: FakeReranker()  # type: ignore[method-assign]
+
+        ranked = db.rerank_parent_contexts(
+            "remove duplicates",
+            [weak_neg, weak_drop, mid, strong],
+            max_parents=4,
+            min_score=0.0,
+            max_score_drop=3.0,
+        )
+        self.assertEqual(
+            [(p["source"], p["page"]) for p in ranked],
+            [("strong.pdf", 86), ("mid.pdf", 132)],
+        )
+        self.assertIn("duplicates are removed", ranked[0].get("matched_span", ""))
+        self.assertNotIn("matched_span", strong)
 
 
 if __name__ == "__main__":

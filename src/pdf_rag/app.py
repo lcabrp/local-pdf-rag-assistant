@@ -40,6 +40,16 @@ class AIHelperApp:
         )
         self.dir_button.pack(pady=5)
 
+        # Default (False) uses "auto" OCR: fast PyMuPDF on digital pages + automatic
+        # Nemotron-3.5-Parse fallback on scanned pages (< 50 chars). Checking this
+        # forces "full" Nemotron parsing on every page (preserves tables, slower).
+        self.full_ocr_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            self.root,
+            text="Full OCR / Table Parse (Nemotron — slower, best for small PDFs)",
+            variable=self.full_ocr_var,
+        ).pack(pady=2)
+
         self.query_label = tk.Label(self.root, text="Ask your question:")
         self.query_label.pack(pady=10)
         self.query_entry = tk.Entry(self.root, width=50)
@@ -87,7 +97,8 @@ class AIHelperApp:
             return
 
         self.answer_text.insert(tk.END, "📂 Browsing and loading directory...\n")
-        self.doc_handler = DocumentHandler(base_dir=dir_path)
+        ocr_mode = "full" if self.full_ocr_var.get() else "auto"
+        self.doc_handler = DocumentHandler(base_dir=dir_path, ocr_mode=ocr_mode)
 
         # Set up a progress bar
         progress_bar = ttk.Progressbar(
@@ -114,7 +125,14 @@ class AIHelperApp:
         missing_faiss = not os.path.exists(self.db_builder.index_file)
         missing_metadata = not os.path.exists(self.db_builder.metadata_file)
 
-        if missing_faiss or missing_metadata or self.db_builder.has_changes(pdf_paths):
+        # Explicitly checking Full OCR must re-parse the selected folder with Nemotron
+        # even if file MD5 hashes match an older PyMuPDF-only index.
+        if (
+            missing_faiss
+            or missing_metadata
+            or self.full_ocr_var.get()
+            or self.db_builder.has_changes(pdf_paths)
+        ):
             self.answer_text.insert(
                 tk.END, "🔄 Changes detected. Extracting pages & rebuilding index...\n"
             )
@@ -122,9 +140,20 @@ class AIHelperApp:
             self.root.update_idletasks()
 
             all_pages = []
-            for pdf_path in pdf_paths:
-                pages = self.doc_handler.extract_pages_from_pdf(pdf_path)
-                all_pages.extend(pages)
+            try:
+                for pdf_path in pdf_paths:
+                    pages = self.doc_handler.extract_pages_from_pdf(pdf_path)
+                    all_pages.extend(pages)
+            finally:
+                # Guarantee Nemotron (~1.44 GB VRAM) unloads before embeddings run
+                self.doc_handler.release_ocr_resources()
+
+            if self.doc_handler.last_ocr_pages > 0:
+                self.answer_text.insert(
+                    tk.END,
+                    f"👁️ Nemotron OCR parsed {self.doc_handler.last_ocr_pages} "
+                    "page(s) and released GPU VRAM.\n",
+                )
 
             self.db_builder.build_embeddings(all_pages, pdf_paths)
             self.answer_text.insert(tk.END, "✅ Index rebuilt successfully.\n")
@@ -160,7 +189,7 @@ class AIHelperApp:
         # Multi-Stage Retrieval Pipeline:
         #   Stage 1 & 2: Hybrid Search (FAISS + Okapi BM25 merged via RRF, top 50 children)
         #   Stage 3:     Two-Tier Parent Expansion (maps child hits -> up to 15 unique 1,500-char parents)
-        #   Stage 4:     Cross-Encoder Reranking (scores (query, parent) pairs on GPU -> top 4 parents)
+        #   Stage 4:     MaxP Cross-Encoder Reranking (scores (query, child_span) pairs on GPU -> top 4 parents)
         # Why 50 -> 15 -> 4:
         #   Across multi-book corpora (10+ PDFs / 25k+ chunks), widening candidate recall
         #   to 50/15 gives indirect passages a chance to reach the Cross-Encoder, while
@@ -176,12 +205,15 @@ class AIHelperApp:
                         f"\n🔀 Expanded queries: {' | '.join(extra_queries)}\n",
                     )
 
+            max_parents = self.llm_client.recommended_max_parents()
             matched_children, relevant_parents = self.db_builder.retrieve_for_query(
                 query,
                 candidate_k=50,
                 rerank_candidates=15,
-                max_parents=4,
+                max_parents=max_parents,
                 extra_queries=extra_queries or None,
+                min_rerank_score=0.0,
+                max_score_drop=3.0,
             )
 
             if not matched_children or not relevant_parents:
@@ -209,7 +241,7 @@ class AIHelperApp:
                         tk.END, f"  [{pos}] {source}, p.{page}: {snippet}...\n"
                     )
 
-            # Stage 5: Synthesize grounded JSON answer + verified page citations from top-3 parents
+            # Stage 5: Synthesize grounded JSON answer + verified page citations from top-4 parents
             self.refine_with_openai(query, relevant_parents)
 
         except Exception as e:  # noqa: BLE001
@@ -259,24 +291,49 @@ class AIHelperApp:
                 return 0.0
         return 0.0
 
-    def _resolve_sources(self, labels, parent_records):
-        """
-        Map the model's "[1]" labels back to the real file and page of each parent context.
-        Drops any label that does not point at a retrieved passage so citations cannot be invented.
+    @staticmethod
+    def _normalize_text(text: str) -> str:
+        """Collapse whitespace and lowercase text for whitespace-insensitive quote checks."""
+        return " ".join(text.lower().split())
+
+    def _resolve_sources(self, labels, parent_records, quote: str | None = None):
+        """Map the model's "[1]" labels back to real file & page citations, verified by quote.
+
+        Why quote-verification helps compact local LLMs:
+        Compact 2B-3B models sometimes extract the right answer from Passage [4] (or [1])
+        while miscounting its bracket number as "[3]". When the model also returns a short
+        verbatim `"quote"`, verifying which retrieved passages actually contain that quote
+        deterministically drops stray labels and corrects label-counting errors.
         """
         if isinstance(labels, str):
             labels = [labels]
         elif not isinstance(labels, list):
-            return []
+            labels = []
 
-        resolved = []
+        cited_positions: list[int] = []
         for label in labels:
             match = _LABEL_NUMBER.search(str(label))
             if match is None:
                 continue
             position = int(match.group())
-            if not 1 <= position <= len(parent_records):
-                continue
+            if 1 <= position <= len(parent_records) and position not in cited_positions:
+                cited_positions.append(position)
+
+        final_positions = cited_positions
+        if isinstance(quote, str):
+            norm_quote = self._normalize_text(quote)
+            if len(norm_quote) >= 12:
+                quote_positions = []
+                for pos, item in enumerate(parent_records, start=1):
+                    text = item.get("text", "") if isinstance(item, dict) else str(item)
+                    if norm_quote in self._normalize_text(text):
+                        quote_positions.append(pos)
+                if quote_positions:
+                    verified = [p for p in cited_positions if p in quote_positions]
+                    final_positions = verified or quote_positions
+
+        resolved = []
+        for position in final_positions:
             item = parent_records[position - 1]
             if isinstance(item, dict):
                 citation = (
@@ -290,17 +347,30 @@ class AIHelperApp:
 
     def refine_with_openai(self, query, relevant_parents):
         """
-        Synthesizes an answer from the retrieved parent contexts using OpenAI JSON mode,
-        returning the answer, a confidence score, and verified page-level citations.
+        Synthesizes an answer from the retrieved parent contexts using JSON mode,
+        returning the answer, a confidence score, and quote-verified page-level citations.
         """
         try:
             passages = []
+            # Why `=== Passage [pos] ===` + `Key excerpt:` + closing delimiters:
+            # Small local LLMs can miscount bare `[1]` labels amid Python list literals
+            # (`[1, 2, 3]`) or get distracted by unrelated code at the top of a 1,500-char
+            # parent. Highlighting the highest-scoring MaxP `matched_span` and closing
+            # each block explicitly keeps 2B-3B models focused on the right evidence.
             for pos, item in enumerate(relevant_parents, start=1):
+                header = f"=== Passage [{pos}] ==="
+                footer = f"=== End Passage [{pos}] ==="
                 if isinstance(item, dict):
                     text = item.get("text", "")
-                    passages.append(f"[{pos}]\n{text}")
+                    matched_span = str(item.get("matched_span", "")).strip()
+                    if matched_span and len(matched_span) < len(text) - 40:
+                        passages.append(
+                            f"{header}\nKey excerpt: {matched_span}\n\n{text}\n{footer}"
+                        )
+                    else:
+                        passages.append(f"{header}\n{text}\n{footer}")
                 else:
-                    passages.append(f"[{pos}]\n{item}")
+                    passages.append(f"{header}\n{item}\n{footer}")
             context = "\n\n".join(passages)
 
             prompt = f"""Answer the question using only the numbered passages below.
@@ -312,12 +382,13 @@ Question: {query}
 
 Rules:
 - Use only the passages. If they do not contain the answer, say so plainly and return an empty sources list.
+- "quote" is one short verbatim phrase copied from the passage that supports your answer (or "" if not found).
 - "sources" must repeat the bracket labels you used, exactly as written, for example ["[1]", "[2]"]. Never invent a label.
 - "confidence" is a number between 0 and 1 saying how well the passages support the answer.
 - Reply with a single JSON object and nothing else.
 
 Response format:
-{{"answer": "text", "sources": ["[1]"], "confidence": 0.0}}"""
+{{"answer": "text", "quote": "verbatim phrase", "sources": ["[1]"], "confidence": 0.0}}"""
 
             llm_result = self.llm_client.chat(
                 messages=[{"role": "user", "content": prompt}],
@@ -328,8 +399,11 @@ Response format:
 
             answer = parsed.get("answer", raw)
             raw_sources = parsed.get("sources", [])
+            raw_quote = parsed.get("quote")
             confidence = self._parse_confidence(parsed.get("confidence", 0.0))
-            sources = self._resolve_sources(raw_sources, relevant_parents)
+            sources = self._resolve_sources(
+                raw_sources, relevant_parents, quote=raw_quote
+            )
 
             model_badge = f"{llm_result.provider}/{llm_result.model}"
             if llm_result.fallback_reason:

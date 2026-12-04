@@ -15,8 +15,10 @@ Architecture Overview:
      scale-invariant candidate list using RRF.
    - Stage 3 (Two-Tier Parent Expansion): Maps matched child chunks back to their
      deduplicated ~1,500-character parent windows (`rerank_candidates`).
-   - Stage 4 (Cross-Encoder Reranking): Jointly scores `(query, parent_text)` pairs on
-     GPU/CPU using a Cross-Encoder to select the final `max_parents` passages for the LLM.
+   - Stage 4 (Cross-Encoder Reranking - MaxP): Splits each candidate parent into
+     ~250-character child spans, scores `(query, child_span)` pairs in one batched
+     GPU/CPU pass, and ranks parents by their highest-scoring child span before
+     returning the full ~1,500-character parents to the LLM.
 """
 
 from __future__ import annotations
@@ -422,27 +424,52 @@ class DatabaseBuilder:
                 return None
         return self.reranker
 
+    def _split_parent_for_rerank(
+        self, parent_text: str, chunk_size: int = 250
+    ) -> list[str]:
+        """Split a parent window into focused ~250-char spans for MaxP Cross-Encoder scoring.
+
+        Why keep spans above 30 chars with a full-text fallback:
+        Matches the child-chunk filter used during indexing so trivial headers/footers do
+        not skew scoring, while preserving short test fixtures and terse pages intact.
+        """
+        cleaned_parent = parent_text.strip()
+        if not cleaned_parent:
+            return [""]
+
+        spans = [
+            chunk.strip()
+            for chunk in self.split_into_chunks(cleaned_parent, chunk_size=chunk_size)
+            if len(chunk.strip()) >= 30
+        ]
+        return spans or [cleaned_parent]
+
     def rerank_parent_contexts(
         self,
         query: str,
         parent_contexts: list[dict],
         max_parents: int = 3,
         extra_queries: list[str] | None = None,
+        min_score: float | None = None,
+        max_score_drop: float | None = None,
     ) -> list[dict]:
-        """Stage 4: Re-score candidate parent passages jointly with the query using a Cross-Encoder.
+        """Stage 4: Re-score candidate parents via MaxP (Max-Passage / Max-Child) Cross-Encoder reranking.
 
-        Why Cross-Encoder reranking is performed on Parent contexts (not Child chunks):
-        -------------------------------------------------------------------------------
-        1. Full context visibility: A 250-char child chunk may contain a section heading
-           or question while the actual answer sits two sentences later in the 1,500-char
-           parent window. Scoring `(query, parent_text)` lets the Cross-Encoder attend
-           across both the heading and the answer simultaneously.
-        2. Compute efficiency: Deduplicating child hits into <=15 unique parent windows
-           before reranking cuts Transformer forward passes by >60%.
-        3. Multi-Query max-scoring: When `extra_queries` are supplied (Query Expansion),
-           each parent is scored against the original query and each expanded variant,
-           keeping its best (max) relevance score so a passage matching a synonym
-           concept (e.g., "Sets" for "remove duplicates") is not penalized.
+        Why MaxP (score child spans, rank & return full parents) beats full-parent scoring:
+        ---------------------------------------------------------------------------------
+        1. Eliminates false co-occurrence: In a 1,500-char parent window spanning multiple
+           Q&As or sections, unrelated sentences 700 chars apart (e.g., "remove values
+           from a list" + "duplicate any lists") can falsely excite a Cross-Encoder when
+           scored together. Scoring ~250-char spans keeps local semantics coherent.
+        2. Prevents signal dilution on MiniLM: Focused 2-sentence answers inside long
+           reference pages keep sharp positive logits instead of being diluted by
+           surrounding examples, while the LLM still receives the full 1,500-char parent
+           and its highest-scoring `matched_span`.
+        3. Faster GPU attention, Multi-Query max-scoring & score-gap pruning: Self-attention
+           scales as $O(L^2)$, so batching short ~250-char spans is faster on GPU than full
+           parents. Taking `max` over all `[query, *extra_queries]` x `spans` preserves
+           concept matches, while optional `min_score` / `max_score_drop` thresholds prune
+           weak trailing distractors so compact local LLMs stay focused.
         """
         if not parent_contexts:
             return []
@@ -459,25 +486,59 @@ class DatabaseBuilder:
                 item.get("text", "") if isinstance(item, dict) else str(item)
                 for item in parent_contexts
             ]
-            # Score every (query_variant, parent_text) pair in a single batched GPU pass
-            pairs = [(q, text) for q in all_queries for text in parent_texts]
+            parent_spans = [
+                self._split_parent_for_rerank(text) for text in parent_texts
+            ]
+
+            pairs: list[tuple[str, str]] = []
+            pair_parent_idx: list[int] = []
+            pair_spans: list[str] = []
+            for q in all_queries:
+                for p_idx, spans in enumerate(parent_spans):
+                    for span in spans:
+                        pairs.append((q, span))
+                        pair_parent_idx.append(p_idx)
+                        pair_spans.append(span)
+
+            # Score every (query_variant, child_span) pair in a single batched pass
             raw_scores = reranker.predict(pairs, show_progress_bar=False)
 
-            num_parents = len(parent_contexts)
-            best_scores: list[float] = []
-            for p_idx in range(num_parents):
-                variant_scores = [
-                    float(raw_scores[q_idx * num_parents + p_idx])
-                    for q_idx in range(len(all_queries))
-                ]
-                best_scores.append(max(variant_scores))
+            best_scores = [float("-inf")] * len(parent_contexts)
+            best_spans = [""] * len(parent_contexts)
+            for p_idx, span, score in zip(
+                pair_parent_idx, pair_spans, raw_scores, strict=False
+            ):
+                score_val = float(score)
+                if score_val > best_scores[p_idx]:
+                    best_scores[p_idx] = score_val
+                    best_spans[p_idx] = span
 
-            scored_parents = sorted(
-                zip(best_scores, parent_contexts, strict=False),
-                key=lambda pair: pair[0],
+            scored = sorted(
+                zip(best_scores, best_spans, parent_contexts, strict=False),
+                key=lambda triple: triple[0],
                 reverse=True,
             )
-            return [parent for _score, parent in scored_parents[:max_parents]]
+            top_score = scored[0][0]
+            selected: list[dict] = []
+            for rank, (score, span, parent) in enumerate(scored):
+                if rank > 0:
+                    if min_score is not None and score < min_score:
+                        continue
+                    if (
+                        max_score_drop is not None
+                        and (top_score - score) > max_score_drop
+                    ):
+                        continue
+                # Return a shallow copy so cached `self.parent_store` entries stay pristine
+                item = (
+                    {**parent, "matched_span": span}
+                    if isinstance(parent, dict) and span
+                    else parent
+                )
+                selected.append(item)
+                if len(selected) >= max_parents:
+                    break
+            return selected
         except Exception as e:  # noqa: BLE001
             print(f"⚠ Error during Cross-Encoder reranking ({e}); using RRF order.")
             return parent_contexts[:max_parents]
@@ -489,6 +550,8 @@ class DatabaseBuilder:
         rerank_candidates: int = 10,
         max_parents: int = 3,
         extra_queries: list[str] | None = None,
+        min_rerank_score: float | None = None,
+        max_score_drop: float | None = None,
     ) -> tuple[list[str], list[dict]]:
         """Execute the full 4-stage retrieval pipeline: Hybrid (FAISS + BM25 + RRF) -> Parent Expansion -> Cross-Encoder Rerank.
 
@@ -498,41 +561,92 @@ class DatabaseBuilder:
             rerank_candidates: Number of deduplicated parent windows to pass into the Cross-Encoder (default: 10).
             max_parents: Final number of top-ranked parent passages to send to the LLM (default: 3).
             extra_queries: Optional LLM-generated alternative queries for Multi-Query Expansion.
+            min_rerank_score: Optional minimum Cross-Encoder logit required for trailing passages.
+            max_score_drop: Optional maximum logit drop below `#1` allowed for trailing passages.
 
         Returns:
             Tuple of `(matched_children, top_reranked_parents)`.
         """
+        target_parents = max(rerank_candidates, max_parents)
         if extra_queries:
-            ranked_lists: list[list[int]] = []
+            # Why round-robin per-query parent pooling instead of RRF across queries:
+            # RRF works great for combining *different retrievers* (FAISS + BM25) on the
+            # *same* query. Across *multiple query variants*, however, the original query
+            # and a close paraphrase double-vote the same generic chunks (~2/65),
+            # outvoting a distinct concept/solution query's #1 hit (~1/61) before the
+            # Cross-Encoder ever sees it. Interleaving each query's top unique parents
+            # round-robin guarantees the Cross-Encoder evaluates every query's best hits.
+            per_query_parents: list[list[tuple[str, dict]]] = []
             for q in [query, *extra_queries]:
                 _dist, q_indices = self.hybrid_search_index(q, candidate_k=candidate_k)
-                if q_indices is not None and len(q_indices) > 0:
-                    ranked_lists.append([int(i) for i in q_indices[0] if i >= 0])
-            fused = reciprocal_rank_fusion(ranked_lists, rrf_k=60, top_n=candidate_k)
-            fused_indices = np.asarray([fused], dtype=np.int64) if fused else []
+                q_children, q_parents = self.retrieve_parent_contexts(
+                    q_indices, max_parents=target_parents
+                )
+                pairs: list[tuple[str, dict]] = []
+                # retrieve_parent_contexts records matched children in lockstep until
+                # max_parents unique parents are collected; pair each parent with its
+                # representative child text.
+                for idx, parent in enumerate(q_parents):
+                    child_txt = q_children[idx] if idx < len(q_children) else ""
+                    pairs.append((child_txt, parent))
+                if pairs:
+                    per_query_parents.append(pairs)
+
+            if not per_query_parents:
+                return [], []
+
+            matched_children: list[str] = []
+            candidate_parents: list[dict] = []
+            seen_keys: set[tuple[str, int, str]] = set()
+            max_depth = max(len(plist) for plist in per_query_parents)
+            for rank in range(max_depth):
+                for plist in per_query_parents:
+                    if rank >= len(plist):
+                        continue
+                    child_txt, parent = plist[rank]
+                    key = (
+                        str(parent.get("source", "")),
+                        int(parent.get("page", 0)),
+                        str(parent.get("text", ""))[:80],
+                    )
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        matched_children.append(child_txt)
+                        candidate_parents.append(parent)
+                        if len(candidate_parents) >= target_parents:
+                            break
+                if len(candidate_parents) >= target_parents:
+                    break
         else:
             _distances, fused_indices = self.hybrid_search_index(
                 query, candidate_k=candidate_k
             )
+            if (
+                fused_indices is None
+                or len(fused_indices) == 0
+                or len(fused_indices[0]) == 0
+            ):
+                return [], []
 
-        if (
-            fused_indices is None
-            or len(fused_indices) == 0
-            or len(fused_indices[0]) == 0
-        ):
-            return [], []
+            matched_children, candidate_parents = self.retrieve_parent_contexts(
+                fused_indices,
+                max_parents=target_parents,
+            )
 
-        matched_children, candidate_parents = self.retrieve_parent_contexts(
-            fused_indices,
-            max_parents=max(rerank_candidates, max_parents),
-        )
         if not candidate_parents:
             return matched_children, []
+
+        rerank_kwargs: dict = {}
+        if min_rerank_score is not None:
+            rerank_kwargs["min_score"] = min_rerank_score
+        if max_score_drop is not None:
+            rerank_kwargs["max_score_drop"] = max_score_drop
 
         top_parents = self.rerank_parent_contexts(
             query,
             candidate_parents,
             max_parents=max_parents,
             extra_queries=extra_queries,
+            **rerank_kwargs,
         )
         return matched_children, top_parents

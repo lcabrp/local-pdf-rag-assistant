@@ -1,12 +1,14 @@
 # Local PDF RAG Assistant
 
-**Local-Hardware Multi-Stage PDF RAG Application** — Built from scratch in native Python using **PyMuPDF**, **PyTorch GPU embeddings & Cross-Encoder reranking** (`CUDA`/`MPS`), **FAISS `QT_fp16` + Okapi BM25 Hybrid Search (RRF)**, **optional Multi-Query expansion**, and **local-first Ollama (`LiquidAI/lfm2.5`) with OpenAI (`gpt-6-luna`) cloud fallback** and verified page-level citations.
+**Privacy-First Local PDF RAG Assistant** — A native Python desktop application for querying local PDF collections with page-level citations using **PyMuPDF**, **NVIDIA Nemotron-3.5-Parse OCR**, **PyTorch embeddings & MaxP Cross-Encoder reranking** (`CUDA` / `MPS` / `CPU`), **FAISS `QT_fp16` + Okapi BM25 Hybrid Search (RRF)**, **Multi-Query expansion**, and **local-first Ollama (`LiquidAI/lfm2.5`)** with optional OpenAI (`gpt-6-luna`) cloud fallback.
 
 ---
 
-## 1. Project Goal & Design Philosophy
+## 1. Problem, Scope & Design Philosophy
 
-Rather than relying on heavy orchestration frameworks (like LangChain or LlamaIndex) or sending entire documents to cloud embedding APIs, **`local-pdf-rag-assistant`** runs the entire RAG pipeline—**indexing, hybrid search, Cross-Encoder reranking, and answer synthesis**—locally on your GPU at \$0 API cost, falling back to OpenAI (`gpt-6-luna`) automatically if local Ollama is offline or spills to CPU.
+- **Problem solved:** Extracting reliable, page-cited answers from dense local PDFs (technical manuals, reference books, scanned reports) without uploading sensitive documents to third-party servers.
+- **How it works:** Runs ingestion, OCR, hybrid vector + lexical search, Cross-Encoder reranking, and LLM synthesis locally on consumer hardware—from **CPU-only laptops** to **4–8 GB mobile GPUs** (`RTX A1000 / A2000 / A4000`)—at **\$0 mandatory API cost**. Cloud fallback via OpenAI is strictly opt-in via `OPENAI_API_KEY`, keeping document privacy under the user's control.
+- **Scope:** Built directly in transparent, inspectable Python (`src/pdf_rag/`) without orchestration frameworks (LangChain/LlamaIndex) or external database servers, targeting single-user local desktop workflows rather than multi-tenant cloud deployments.
 
 ### Key Highlights
 1. **Zero Framework Bloat:** Written in clean, well-commented, inspectable Python (`src/pdf_rag/`).
@@ -16,16 +18,20 @@ Rather than relying on heavy orchestration frameworks (like LangChain or LlamaIn
 3. **Hybrid Search (FAISS Dense Vector + Okapi BM25 with Light Stemming + RRF):**
    - Pure embeddings understand paraphrased concepts but blur exact technical strings (`E-409`, `Clause 14.3(b)`).
    - `hybrid_search.py` pairs FAISS L2 vector search with an inverted-index Okapi BM25 engine (with lightweight inflection stemming `_light_stem()` so `remove` matches `removed`) and merges candidates via **Reciprocal Rank Fusion (RRF)**.
-4. **Optional Multi-Query Expansion & Local Cross-Encoder Reranking (`cross-encoder/ms-marco-MiniLM-L-6-v2`):**
-   - When **Expand query (Multi-Query)** is checked, `expand_query()` generates 2 alternative queries (a paraphrase + a solution/concept query) before running Hybrid Search + RRF.
-   - `rerank_parent_contexts()` jointly scores up to 15 candidate parent windows against the query (and any expanded variants via max-scoring) on GPU/CPU to pick the **top 4 parents**.
-5. **Local-First Ollama Generation with No-CPU-Spill Guard & OpenAI Fallback:**
-   - `LocalFirstLLMClient` (`src/pdf_rag/llm_client.py`) calls local Ollama (`/api/chat` with `format: "json"`, `num_ctx: 4096`) first and checks `/api/ps` (`size_vram` vs. `size`). If Ollama is unreachable or spills layers onto the CPU, it falls back seamlessly to OpenAI (`gpt-6-luna`).
-6. **Anti-Hallucination Page Citations, Refusal Mode & Inspection Controls:**
+4. **Round-Robin Multi-Query Expansion & MaxP Cross-Encoder Reranking (`cross-encoder/ms-marco-MiniLM-L-6-v2`):**
+   - When **Expand query (Multi-Query)** is checked, `expand_query()` generates 2 alternative queries (a paraphrase + a concept/solution query). Each variant searches independently and feeds candidates via **round-robin per-query parent pooling** so generic paraphrases cannot outvote concept hits.
+   - `rerank_parent_contexts()` uses **MaxP (Max-Child) Cross-Encoder reranking**: scoring focused ~250-char child spans in one batched GPU pass against all query variants and ranking each parent by its highest child score (eliminating false co-occurrence and signal dilution) before returning the **top 4 full 1,500-char parents**.
+5. **VRAM-Aware Auto-Model Selection & No-CPU-Spill Guard (`src/pdf_rag/llm_client.py`):**
+   - With `OLLAMA_MODEL=auto` (default), `LocalFirstLLMClient` inspects CUDA VRAM and Ollama `/api/tags` to pick the strongest installed model that fits—`hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M` on **8 GB** GPUs (`4` parents) or `LiquidAI/lfm2.5-2.6b` on **4–6 GB** A1000/A2000 GPUs (`3` parents + score-gap pruning)—and checks `/api/ps` (`size_vram` vs. `size`) to fall back to OpenAI (`gpt-6-luna`) if Ollama is offline or spills to CPU.
+6. **Anti-Hallucination Quote-Verified Citations, Refusal Mode & Inspection Controls:**
    - **Documents only (refuse if not found)** defaults to `True` so the model refuses rather than guessing from general weights.
-   - **Show retrieved passages** displays the exact top-4 parent snippets sent to the LLM so you can distinguish retrieval errors from generation errors.
-   - `_resolve_sources()` deterministically maps `"[1]"`–`"[4]"` back to `<filename>.pdf, page <N>` in Python and drops any unretrieved labels so citations can never be invented.
-7. **Portable Hardware Acceleration (`CUDA` / `MPS` / `CPU`) & `QT_fp16` Quantization:**
+   - **Show retrieved passages** displays the exact retrieved snippets sent to the LLM so you can distinguish retrieval errors from generation errors.
+   - Each passage highlights its highest-scoring MaxP `Key excerpt:` inside explicit `=== Passage [pos] === ... === End Passage [pos] ===` tags, and `_resolve_sources()` cross-checks any verbatim `"quote"` against the passages to fix miscounted bracket labels deterministically.
+7. **Hybrid Local OCR & Table Parsing (`nvidia/Nemotron-3.5-Parse`, 631M):**
+   - Defaults to **`auto` OCR mode**: uses instant `PyMuPDF` extraction on digital pages and automatically invokes `Nemotron-3.5-Parse` (~1.44 GB peak VRAM) on scanned/image-only pages (`< 50` chars).
+   - Optional **Full OCR / Table Parse** GUI checkbox runs Nemotron on every page and converts LaTeX `\begin{tabular}` output into Markdown pipe tables.
+   - Explicitly unloads OCR weights (`~0.009 GB` VRAM) before embeddings or Ollama run so **4 GB–8 GB** GPUs never collide.
+8. **Portable Hardware Acceleration (`CUDA` / `MPS` / `CPU`) & `QT_fp16` Quantization:**
    - Automatically detects `cuda` (any NVIDIA GPU), `mps` (Apple Silicon), or `cpu`.
    - Uses `faiss.IndexScalarQuantizer(dimension, faiss.ScalarQuantizer.QT_fp16)` (`float16`, 2 bytes/dim), cutting `index/index.faiss` in half (`77.67 MB` $\to$ **`38.84 MB`** for 26.5k chunks).
    - Checks MD5 file hashes *before* PyMuPDF parsing so unchanged folders skip PDF extraction and load immediately.
@@ -40,9 +46,9 @@ The application operates in two distinct phases: **Phase 1: Ingestion** (run onc
 ========================= PHASE 1: INGESTION (One-Time Per Folder) =========================
 1. Curated PDF Folder (e.g., 2–5 related PDFs)
       │
-      ▼ [PyMuPDF: extract_pages_from_pdf() in document_handler.py]
+      ▼ [MD5 Hash Check first; then PyMuPDF + auto/full Nemotron-3.5-Parse OCR -> unload VRAM]
 2. Per-Page Records: [{"source": "Book.pdf", "page": 187, "text": "..."}]
-   (Pure text extracted per page; images/graphs skipped, table grids flattened)
+   (Digital pages via PyMuPDF; scanned pages / Full OCR via Nemotron + Markdown tables)
       │
       ▼ [build_embeddings() in database_builder.py]
 3. Two-Tier Split:
@@ -68,11 +74,11 @@ The application operates in two distinct phases: **Phase 1: Ingestion** (run onc
       ▼ [Stage 2 - Reciprocal Rank Fusion (RRF) in hybrid_search.py]
 2. Top-50 Fused Child Chunk Indices (combining semantic similarity + exact/stemmed keyword matches)
       │
-      ▼ [Stage 3 - Two-Tier Parent Expansion: retrieve_parent_contexts()]
+      ▼ [Stage 3 - Two-Tier Parent Expansion: retrieve_parent_contexts() / Round-Robin Pooling]
 3. Up to 15 Deduplicated Parent Contexts (~1,500 chars each, with source filename & page number)
       │
-      ▼ [Stage 4 - Cross-Encoder Reranking: CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2") on GPU]
-4. Top-4 Reranked Parent Contexts (jointly scored against query + any expanded variants)
+      ▼ [Stage 4 - MaxP Cross-Encoder Reranking: ms-marco-MiniLM-L-6-v2 on GPU]
+4. Top-4 Reranked Parent Contexts (parents ranked by max child-span score across all query variants)
       │
       ▼ [Stage 5 - Grounded Synthesis: LocalFirstLLMClient -> Ollama (100% VRAM guard) or OpenAI fallback]
 5. Validated JSON Reply: {"answer": "...", "sources": ["[1]"], "confidence": 0.95}
@@ -91,12 +97,15 @@ The application operates in two distinct phases: **Phase 1: Ingestion** (run onc
 # 1. Install dependencies (including CUDA-enabled PyTorch on Windows/Linux)
 uv sync
 
-# 2. Pull a local Ollama model (recommended 1.7 GB model fits 4 GB / 6 GB / 8 GB GPUs)
+# 2. Pull the local Ollama model matching your laptop hardware
+#    8 GB GPUs (RTX A4000 / 2000): hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M
+#    4-6 GB GPUs (RTX A1000 / A2000) or CPU-only laptops: LiquidAI/lfm2.5-2.6b (or LFM2.5-1.2B-Instruct)
 ollama pull LiquidAI/lfm2.5-2.6b
 
-# 3. Configure local Ollama model & optional OpenAI cloud fallback
+# 3. Configure environment (`OLLAMA_MODEL=auto` picks the best installed model automatically,
+#    and CPU-only laptops run compact Liquid models locally without needing any cloud API key)
 Copy-Item .env.example .env
-# Edit .env and set OLLAMA_MODEL=LiquidAI/lfm2.5-2.6b (and optional OPENAI_API_KEY=...)
+# Optional: set OPENAI_API_KEY=... for cloud fallback, or override OLLAMA_MODEL=...
 
 # 4. Launch the desktop GUI
 uv run pdf-rag
@@ -106,10 +115,29 @@ uv run python -m unittest discover -s tests -v
 ```
 
 1. Click **Browse** and select a folder containing your PDFs (e.g., `data/pdfs/`).
-2. The app checks MD5 file hashes *first*. On unchanged folders it skips PyMuPDF parsing and loads the cached `index/` + in-memory BM25 index immediately; when files change it extracts pages, embeds on your GPU, and saves `index/index.faiss` and `index/metadata.json`.
+2. The app checks MD5 file hashes *first*. On unchanged folders it skips PyMuPDF parsing and loads the cached `index/` + in-memory BM25 index immediately; when files change it extracts pages (using `PyMuPDF` + automatic Nemotron OCR only on scanned/image pages), embeds, and saves `index/index.faiss` and `index/metadata.json`.
 3. Enter a question, toggle **Documents only**, **Show retrieved passages**, or **Expand query (Multi-Query)** as needed, and click **Get Answer**.
 
-For detailed VRAM budgets, Liquid AI benchmarks, and 4 GB / 6 GB / 8 GB laptop `.env` profiles, see [`docs/local-llm-and-hardware-guide.md`](docs/local-llm-and-hardware-guide.md).
+### Example Local Output (15-PDF Corpus, 100% Local Ollama)
+
+```text
+🔀 Expanded queries: How can I eliminate duplicate elements from a Python list while preserving order? | ...
+
+✨ Answer:
+To remove duplicates from a list, you can convert the list to a set (which automatically removes duplicates) and then back to a list.
+🤖 Model: ollama/LiquidAI/lfm2.5-2.6b
+📊 Confidence: 90%
+📚 Sources: The Quick Python Book.pdf, page 86
+
+# Grounded negative control (topic absent from indexed books):
+✨ Answer:
+The provided passages do not contain instructions on how to read a parquet file using Pandas.
+🤖 Model: ollama/LiquidAI/lfm2.5-2.6b
+📊 Confidence: 0%
+📚 Sources: None cited
+```
+
+For detailed VRAM budgets, CPU-only vs. 4–8 GB GPU profiles, and Liquid AI benchmarks, see [`docs/local-llm-and-hardware-guide.md`](docs/local-llm-and-hardware-guide.md).
 
 ---
 
@@ -122,14 +150,18 @@ local-pdf-rag-assistant/
 │       ├── __init__.py
 │       ├── app.py              # Tkinter desktop GUI, prompt builder, and source resolver
 │       ├── database_builder.py # Two-Tier chunker, FAISS + BM25 hybrid retriever, and Cross-Encoder reranker
-│       ├── document_handler.py # PyMuPDF directory scanner and per-page text extractor
+│       ├── document_handler.py # PyMuPDF scanner & hybrid PyMuPDF/Nemotron-3.5-Parse extractor
 │       ├── hybrid_search.py    # Inverted-index Okapi BM25 and Reciprocal Rank Fusion (RRF)
-│       └── llm_client.py       # Local-first Ollama client (no-CPU-spill guard) + OpenAI fallback
+│       ├── llm_client.py       # Local-first Ollama client (no-CPU-spill guard) + OpenAI fallback
+│       └── ocr_parser.py       # Lazy Nemotron-3.5-Parse OCR, LaTeX->Markdown tables, VRAM unload
 ├── scripts/
 │   ├── eval_retrieval.py       # Benchmark Dense-only vs. Hybrid+Rerank Hit@3 accuracy locally
-│   └── preview_pdfs.py         # CLI utility to inspect extracted text from PDFs
+│   ├── preview_pdfs.py         # CLI utility to inspect extracted text from PDFs
+│   └── test_nemotron_parse.py  # 1-page GPU smoke test for NVIDIA Nemotron-3.5-Parse
 ├── docs/
+│   ├── engineering-log-and-fixes.md                  # Chronological engineering log: what we built, fixed, and why
 │   ├── local-llm-and-hardware-guide.md               # Local-first Ollama / Liquid AI models & 4-8 GB GPU guide
+│   ├── ocr-and-layout-parsing-guide.md               # Nemotron-3.5-Parse OCR, table conversion & VRAM lifecycle
 │   ├── rag-landscape-and-enterprise-architecture.md  # RAG storage, retrieval, and enterprise architecture guide
 │   ├── sibling-repo-comparison-pdf-rag-assistant.md  # Side-by-side comparison & future upgrade notes for pdf-rag-assistant
 │   ├── why-hybrid-search-and-reranking.md            # Before vs. After analysis of Hybrid BM25 + Cross-Encoder improvements
@@ -140,8 +172,10 @@ local-pdf-rag-assistant/
 ├── tests/
 │   ├── __init__.py
 │   ├── eval_questions.example.json # Template for 10-question local retrieval evaluation
-│   ├── test_hybrid_and_rerank.py   # Unit tests for BM25 tokenization, exact ID search, and RRF
-│   └── test_llm_client.py          # Unit tests for local-first Ollama + CPU-spill cloud fallback
+│   ├── test_app_grounding.py       # Unit tests for quote-verified citation resolution & refusals
+│   ├── test_hybrid_and_rerank.py   # Unit tests for BM25, RRF, Round-Robin Multi-Query & MaxP reranking
+│   ├── test_llm_client.py          # Unit tests for auto-model selection, CPU-only mode & OpenAI fallback
+│   └── test_ocr_parser.py          # Unit tests for Nemotron table conversion & off/auto/full OCR modes
 ├── index/                      # Persisted QT_fp16 FAISS index and UTF-8 metadata dictionary
 ├── pyproject.toml              # Dependencies & `pdf-rag` entry point managed via uv
 ├── .env.example                # Environment variable template

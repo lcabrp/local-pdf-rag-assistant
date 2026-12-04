@@ -17,12 +17,15 @@ Design decisions:
    - Supports `"format": "json"` for grammar-constrained JSON output.
    - Pins a uniform `"num_ctx": 4096` so the KV cache stays small in VRAM and
      Ollama does not reload the model between calls.
-3. **No-CPU-Spill Guard (`/api/ps`):**
+3. **No-CPU-Spill Guard (`/api/ps`) with CPU-Only Support:**
    On an 8 GB GPU (e.g., RTX A4000 Laptop), PyTorch embeddings + Cross-Encoder
-   use ~0.8 GB VRAM. A 6.1 GB model (`gemma4:e4b-it-qat`) fits in the remaining
-   VRAM, whereas a 7.6 GB model (`gemma4:12b`) spills to system RAM/CPU and
-   becomes painfully slow. Checking `/api/ps` (`size_vram` vs `size`) lets us
-   detect CPU spill and fall back to cloud automatically.
+   use ~0.8 GB VRAM. A 4.9 GB model (`LFM2.5-8B-A1B`) fits in the remaining VRAM,
+   whereas a 7.6 GB model (`gemma4:12b`) spills to system RAM/CPU and becomes
+   painfully slow. When a CUDA GPU is present, checking `/api/ps` (`size_vram` vs
+   `size`) detects accidental CPU spill and falls back to cloud; on CPU-only
+   laptops (`detect_gpu_vram_gb() is None`), the guard automatically stands down
+   so compact Liquid models (`lfm2.5-2.6b`, `LFM2.5-1.2B`) run locally with no API
+   key (overridable via `OLLAMA_REQUIRE_GPU_ONLY`).
 4. **Lazy OpenAI client initialization:**
    `OpenAI()` is only constructed if cloud fallback is actually needed, so
    local-only runs work even without `OPENAI_API_KEY` set.
@@ -32,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -39,9 +43,101 @@ from dataclasses import dataclass
 from openai import OpenAI
 
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
-DEFAULT_OLLAMA_MODEL = "gemma4:e4b-it-qat"
+DEFAULT_OLLAMA_MODEL = "auto"
+DEFAULT_FALLBACK_OLLAMA_MODEL = "LiquidAI/lfm2.5-2.6b"
 DEFAULT_OPENAI_MODEL = "gpt-6-luna"
 DEFAULT_OLLAMA_NUM_CTX = 4096
+
+# Ordered auto-selection preferences per GPU VRAM tier.
+# 8 GB+ GPUs run the 8.3B-A1B MoE cleanly (~4.9 GB VRAM alongside ~0.81 GB PyTorch);
+# 4-6 GB GPUs (RTX A1000 / A2000) stay 100% in VRAM with compact <=2.6B models.
+HIGH_VRAM_MODEL_PREFERENCES: tuple[str, ...] = (
+    "hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M",
+    "LiquidAI/lfm2.5-2.6b",
+    "hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+    "hf.co/LiquidAI/LFM3-1.7B-GGUF",
+    "gemma4:e4b-it-qat",
+)
+COMPACT_VRAM_MODEL_PREFERENCES: tuple[str, ...] = (
+    "LiquidAI/lfm2.5-2.6b",
+    "hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF",
+    "hf.co/LiquidAI/LFM3-1.7B-GGUF",
+)
+_PARAM_SIZE_RE = re.compile(r"(?:^|[-_/:])(\d+(?:\.\d+)?)b(?:\b|[-_/:])", re.IGNORECASE)
+
+
+def detect_gpu_vram_gb() -> float | None:
+    """Return total CUDA GPU VRAM in GiB, or None if unavailable."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        return float(torch.cuda.get_device_properties(0).total_memory) / (1024**3)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def is_compact_model(model_name: str) -> bool:
+    """Return True when the model tag indicates <= 3.5B parameters (e.g., 1.2B, 2.6B)."""
+    match = _PARAM_SIZE_RE.search(model_name or "")
+    if not match:
+        return False
+    try:
+        return float(match.group(1)) <= 3.5
+    except ValueError:
+        return False
+
+
+def select_best_installed_model(
+    installed_models: list[dict], vram_gb: float | None
+) -> str | None:
+    """Pick the strongest installed non-thinking Ollama model that fits local GPU VRAM."""
+    named_entries = [
+        (entry, str(entry.get("name") or entry.get("model") or "").strip())
+        for entry in installed_models
+    ]
+    named_entries = [(entry, name) for entry, name in named_entries if name]
+    if not named_entries:
+        return None
+
+    preferences = (
+        HIGH_VRAM_MODEL_PREFERENCES
+        if vram_gb is not None and vram_gb >= 7.5
+        else COMPACT_VRAM_MODEL_PREFERENCES
+    )
+
+    for pref in preferences:
+        pref_lower = pref.lower()
+        allow_base_match = ":" not in pref_lower
+        for _entry, raw_name in named_entries:
+            name_lower = raw_name.lower()
+            if name_lower == pref_lower or (
+                allow_base_match and name_lower.split(":", 1)[0] == pref_lower
+            ):
+                return raw_name
+
+    # Skip reasoning `-thinking` models in fallback selection because JSON RAG
+    # extraction is degraded when `"think": false` suppresses chain-of-thought.
+    non_thinking = [
+        (entry, name) for entry, name in named_entries if "thinking" not in name.lower()
+    ]
+    pool = non_thinking or named_entries
+
+    if vram_gb is not None:
+        budget_bytes = max(vram_gb - 1.5, 1.0) * (1024**3)
+        fitting = [
+            (int(entry.get("size", 0) or 0), name)
+            for entry, name in pool
+            if 0 < int(entry.get("size", 0) or 0) <= budget_bytes
+        ]
+        if fitting:
+            return max(fitting, key=lambda item: item[0])[1]
+
+    sized = [
+        (int(entry.get("size", 0) or 0) or float("inf"), name) for entry, name in pool
+    ]
+    return min(sized, key=lambda item: item[0])[1]
 
 
 @dataclass(frozen=True)
@@ -63,7 +159,7 @@ class LocalFirstLLMClient:
         ollama_model: str | None = None,
         openai_model: str | None = None,
         ollama_num_ctx: int = DEFAULT_OLLAMA_NUM_CTX,
-        require_gpu_only: bool = True,
+        require_gpu_only: bool | None = None,
         timeout_seconds: int = 120,
     ) -> None:
         raw_url = (
@@ -77,9 +173,53 @@ class LocalFirstLLMClient:
             openai_model or os.getenv("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL
         )
         self.ollama_num_ctx = ollama_num_ctx
-        self.require_gpu_only = require_gpu_only
+        if require_gpu_only is None:
+            env_guard = os.getenv("OLLAMA_REQUIRE_GPU_ONLY", "").strip().lower()
+            if env_guard in {"1", "true", "yes"}:
+                require_gpu_only = True
+            elif env_guard in {"0", "false", "no"}:
+                require_gpu_only = False
+        self.require_gpu_only: bool | None = require_gpu_only
         self.timeout_seconds = timeout_seconds
         self._openai_client: OpenAI | None = None
+        self._resolved_ollama_model: str | None = None
+
+    def _should_enforce_gpu_only(self) -> bool:
+        """Enforce 99% VRAM guard on CUDA GPUs, while allowing CPU-only machines to run locally."""
+        if self.require_gpu_only is not None:
+            return bool(self.require_gpu_only)
+        return detect_gpu_vram_gb() is not None
+
+    def resolve_ollama_model(self) -> str:
+        """Return explicit `OLLAMA_MODEL`, or auto-select best installed GPU-fitting model."""
+        raw_model = (self.ollama_model or "").strip()
+        if raw_model and raw_model.lower() != "auto":
+            return raw_model
+        if self._resolved_ollama_model is not None:
+            return self._resolved_ollama_model
+
+        vram_gb = detect_gpu_vram_gb()
+        chosen: str | None = None
+        try:
+            tags_data = self._get_json("/api/tags")
+            installed = tags_data.get("models", [])
+            if isinstance(installed, list):
+                chosen = select_best_installed_model(installed, vram_gb)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            chosen = None
+
+        self._resolved_ollama_model = chosen or DEFAULT_FALLBACK_OLLAMA_MODEL
+        vram_label = (
+            f"{vram_gb:.1f} GB VRAM" if vram_gb is not None else "CPU/unknown VRAM"
+        )
+        print(
+            f"🤖 Auto-selected Ollama model ({vram_label}): {self._resolved_ollama_model}"
+        )
+        return self._resolved_ollama_model
+
+    def recommended_max_parents(self) -> int:
+        """Keep compact <=3.5B models focused on top 3 passages; 8B+ models handle 4."""
+        return 3 if is_compact_model(self.resolve_ollama_model()) else 4
 
     def _get_openai_client(self) -> OpenAI:
         """Lazily instantiate the OpenAI client only when cloud fallback is triggered."""
@@ -131,17 +271,20 @@ class LocalFirstLLMClient:
         self,
         messages: list[dict[str, str]],
         json_mode: bool = False,
-        temperature: float = 0.1,
+        temperature: float = 0.0,
         num_predict: int = 2048,
     ) -> str:
-        # Why `num_predict` defaults to 2048 (not 150-512):
+        # Why `num_predict` defaults to 2048 (not 150-512) and `temperature=0.0`:
         # `num_predict` is an upper bound; non-thinking models stop at EOS right after
         # the closing `}` with zero extra latency. However, some HuggingFace GGUF
         # reasoning models (e.g. LFM2.5-8B-A1B) ignore `"think": false` and count
         # `message.thinking` tokens against `num_predict`—if the cap is too low, they
         # hit `done_reason: "length"` before emitting `message.content` (returning "").
+        # Greedy decoding (`temperature=0.0`) prevents compact models from drifting
+        # across identical runs when citing bracket labels.
+        model_name = self.resolve_ollama_model()
         payload: dict = {
-            "model": self.ollama_model,
+            "model": model_name,
             "stream": False,
             "think": False,
             "messages": messages,
@@ -164,12 +307,10 @@ class LocalFirstLLMClient:
             if not isinstance(parsed, dict):
                 raise RuntimeError("Ollama JSON response was not an object")
 
-        if self.require_gpu_only:
-            fits_vram, detail = self.check_ollama_vram_fit(self.ollama_model)
+        if self._should_enforce_gpu_only():
+            fits_vram, detail = self.check_ollama_vram_fit(model_name)
             if not fits_vram:
-                raise RuntimeError(
-                    f"CPU spill detected for {self.ollama_model}: {detail}"
-                )
+                raise RuntimeError(f"CPU spill detected for {model_name}: {detail}")
 
         return content
 
@@ -199,6 +340,7 @@ class LocalFirstLLMClient:
         fallback_reason: str | None = None
 
         if prefer_local:
+            model_name = self.resolve_ollama_model()
             try:
                 content = self._call_ollama(
                     messages, json_mode=json_mode, num_predict=num_predict
@@ -206,7 +348,7 @@ class LocalFirstLLMClient:
                 return LLMResult(
                     content=content,
                     provider="ollama",
-                    model=self.ollama_model,
+                    model=model_name,
                 )
             except (
                 urllib.error.URLError,
@@ -217,7 +359,7 @@ class LocalFirstLLMClient:
             ) as exc:
                 fallback_reason = str(exc)
                 print(
-                    f"⚠ Local Ollama ({self.ollama_model}) unavailable or spilled to CPU "
+                    f"⚠ Local Ollama ({model_name}) unavailable or spilled to CPU "
                     f"({fallback_reason}); falling back to OpenAI ({self.openai_model})."
                 )
 

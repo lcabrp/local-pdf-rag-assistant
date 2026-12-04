@@ -1,17 +1,21 @@
 [project]
 name = "local-pdf-rag-assistant"
 version = "0.1.0"
-description = "Local-Hardware Two-Tier PDF RAG Assistant (PyTorch GPU + FAISS QT_fp16 + Page Citations)"
+description = "Privacy-First Local PDF RAG Assistant (Hybrid BM25+FAISS, MaxP Reranking, Nemotron OCR & Local-First Ollama)"
 readme = "README.md"
 requires-python = ">=3.13,<3.15"
 dependencies = [
+    "beautifulsoup4>=4.12.0",
     "faiss-cpu>=1.15.1",
     "openai>=3.46.0",
+    "pillow>=11.0.0",
     "pymupdf>=2.0",
     "python-dotenv>=1.2.4",
     "ruff>=0.17.3",
     "sentence-transformers>=6.2.0",
+    "timm>=1.0.0",
     "torch>=2.6.0",
+    "torchvision>=0.21.0",
 ]
 
 [project.scripts]
@@ -26,6 +30,9 @@ packages = ["src/pdf_rag"]
 
 [tool.uv.sources]
 torch = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]
+torchvision = [
     { index = "pytorch-cu128", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
 ]
 

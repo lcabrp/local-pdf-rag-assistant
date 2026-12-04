@@ -9,15 +9,15 @@ This document records the architectural differences between **`local-pdf-rag-ass
 | Dimension | `pdf-rag-assistant` (Sibling) | `local-pdf-rag-assistant` (This Repo) |
 | :--- | :--- | :--- |
 | **UI / Entry Points** | Streamlit web UI (`app.py`) + CLI (`main.py`) | Tkinter desktop GUI (`src/pdf_rag/app.py`, `uv run pdf-rag`) |
-| **PDF Extractor** | `pypdf` (`rag/pdf_loader.py`) | `pymupdf` (`src/pdf_rag/document_handler.py`) |
+| **PDF Extractor** | `pypdf` (`rag/pdf_loader.py`) | `pymupdf` + hybrid `auto`/`full` `Nemotron-3.5-Parse` OCR (`document_handler.py`, `ocr_parser.py`) |
 | **Embeddings** | OpenAI `text-embedding-3-small` API (`rag/ingest.py`) | Local `SentenceTransformer("all-mpnet-base-v2")` on CUDA/MPS/CPU |
 | **Vector Store** | ChromaDB persistent collection (`./chroma_db` via `chromadb.PersistentClient`) | FAISS `IndexScalarQuantizer(QT_fp16)` (`index/index.faiss`) + `index/metadata.json` |
 | **Chunking Strategy** | Fixed 500-char slices (`CHUNK_SIZE=500`, `CHUNK_OVERLAP=100`, can split mid-word) | Word-boundary-safe Two-Tier: 250-char children $\to$ 1,500-char overlapping parents |
-| **Lexical / Hybrid Search** | **None** — dense-only `collection.query(..., n_results=5)` (`rag/retrieve.py`) | **Okapi BM25 + FAISS** merged via Reciprocal Rank Fusion (`rrf_k=60`) |
-| **Reranking** | **None** — top 5 Chroma hits go directly to prompt | **Cross-Encoder** (`cross-encoder/ms-marco-MiniLM-L-6-v2`) reranks up to 10 parents $\to$ top 3 |
-| **Grounding & Citations** | Prompt-level refusal + `[n]` label $\to$ `source, page` mapping + Pydantic schema (`rag/answer.py`) | Code-level refusal toggle (`Documents only`) + `[n]` label $\to$ `source, page` mapping |
+| **Lexical / Hybrid Search** | **None** — dense-only `collection.query(..., n_results=5)` (`rag/retrieve.py`) | **Okapi BM25 + FAISS** merged via Reciprocal Rank Fusion (`rrf_k=60`) + optional Multi-Query |
+| **Reranking** | **None** — top 5 Chroma hits go directly to prompt | **MaxP Cross-Encoder** (`ms-marco-MiniLM-L-6-v2`) scores child spans across 15 parents $\to$ top 3–4 |
+| **Grounding & Citations** | Prompt-level refusal + `[n]` label $\to$ `source, page` mapping + Pydantic schema (`rag/answer.py`) | Code-level refusal toggle (`Documents only`) + quote-verified `[n]` $\to$ `source, page` mapping |
 | **Debugging & Evals** | None | `Show retrieved passages` GUI toggle + `scripts/eval_retrieval.py` Hit@3 benchmark |
-| **Offline Capability** | Requires OpenAI API for both indexing and querying | Indexing, BM25, FAISS, and Cross-Encoder reranking run 100% offline (\$0 API cost) |
+| **Offline Capability** | Requires OpenAI API for both indexing and querying | Full local/offline pipeline (Ollama `LiquidAI/lfm2.5` + embeddings + OCR) with optional OpenAI fallback (\$0 API cost) |
 
 ---
 

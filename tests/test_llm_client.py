@@ -7,7 +7,11 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 
-from pdf_rag.llm_client import LocalFirstLLMClient
+from pdf_rag.llm_client import (
+    LocalFirstLLMClient,
+    is_compact_model,
+    select_best_installed_model,
+)
 
 
 class TestLocalFirstLLMClient(unittest.TestCase):
@@ -145,6 +149,76 @@ class TestLocalFirstLLMClient(unittest.TestCase):
                 "Python unique elements from sequence",
             ],
         )
+
+    def test_select_best_installed_model_by_gpu_vram_tier(self) -> None:
+        """Auto-selection picks 8B MoE on 8 GB GPUs and compact 2.6B on 4 GB A1000 GPUs."""
+        installed = [
+            {"name": "LiquidAI/lfm2.5-2.6b:latest", "size": 1_800_000_000},
+            {
+                "name": "hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M",
+                "size": 5_200_000_000,
+            },
+            {"name": "hf.co/LiquidAI/LFM3-1.7B-GGUF", "size": 1_200_000_000},
+        ]
+
+        # 8 GB RTX A4000 / 2000 selects the 8B-A1B MoE
+        self.assertEqual(
+            select_best_installed_model(installed, vram_gb=8.0),
+            "hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M",
+        )
+        # 4 GB RTX A1000 skips 8B and picks 2.6B
+        self.assertEqual(
+            select_best_installed_model(installed, vram_gb=4.0),
+            "LiquidAI/lfm2.5-2.6b:latest",
+        )
+
+    def test_is_compact_model_and_recommended_max_parents(self) -> None:
+        """Compact <=3.5B models get max_parents=3; 8B+ models get max_parents=4."""
+        self.assertTrue(is_compact_model("LiquidAI/lfm2.5-2.6b:latest"))
+        self.assertTrue(is_compact_model("hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF"))
+        self.assertFalse(is_compact_model("hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M"))
+
+        client_compact = LocalFirstLLMClient(ollama_model="LiquidAI/lfm2.5-2.6b")
+        client_8b = LocalFirstLLMClient(
+            ollama_model="hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M"
+        )
+        self.assertEqual(client_compact.recommended_max_parents(), 3)
+        self.assertEqual(client_8b.recommended_max_parents(), 4)
+
+    def test_allows_cpu_execution_on_cpu_only_machine(self) -> None:
+        """CPU-only laptops (no CUDA GPU) run local compact Liquid models without cloud fallback."""
+        client = LocalFirstLLMClient(ollama_model="LiquidAI/lfm2.5-2.6b")
+        valid_json = json.dumps(
+            {"answer": "Use set(items).", "sources": ["[1]"], "confidence": 0.9}
+        )
+
+        with (
+            patch("pdf_rag.llm_client.detect_gpu_vram_gb", return_value=None),
+            patch.object(
+                client,
+                "_post_json",
+                return_value={"message": {"content": valid_json}},
+            ),
+            patch.object(
+                client,
+                "_get_json",
+                return_value={
+                    "models": [
+                        {
+                            "name": "LiquidAI/lfm2.5-2.6b",
+                            "size": 1_700_000_000,
+                            "size_vram": 0,
+                        }
+                    ]
+                },
+            ),
+            patch.object(client, "_call_openai") as mock_openai,
+        ):
+            result = client.chat([{"role": "user", "content": "hi"}], json_mode=True)
+
+        self.assertEqual(result.provider, "ollama")
+        self.assertIsNone(result.fallback_reason)
+        mock_openai.assert_not_called()
 
 
 if __name__ == "__main__":
