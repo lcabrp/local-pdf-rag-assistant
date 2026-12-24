@@ -8,6 +8,7 @@ import urllib.error
 from unittest.mock import patch
 
 from pdf_rag.llm_client import (
+    JsonAnswerStreamExtractor,
     LocalFirstLLMClient,
     is_compact_model,
     select_best_installed_model,
@@ -219,6 +220,47 @@ class TestLocalFirstLLMClient(unittest.TestCase):
         self.assertEqual(result.provider, "ollama")
         self.assertIsNone(result.fallback_reason)
         mock_openai.assert_not_called()
+
+    def test_json_answer_stream_extractor_handles_chunked_escapes(self) -> None:
+        """Extracts only unescaped `"answer"` text across arbitrary chunk splits."""
+        extractor = JsonAnswerStreamExtractor()
+        chunks = [
+            '{"ans',
+            'wer": "Use ',
+            "set(x)\\nNext",
+            ': \\"caf\\u00',
+            'e9\\"", "quote": "hidden", ',
+            '"sources": ["[1]"], "confidence": 0.9}',
+        ]
+        emitted = "".join(extractor.feed(c) for c in chunks)
+        self.assertEqual(emitted, 'Use set(x)\nNext: "café"')
+
+    def test_chat_streams_answer_tokens_and_validates_json(self) -> None:
+        """Streaming mode delivers readable answer deltas and still validates final JSON."""
+        client = LocalFirstLLMClient(
+            ollama_model="LiquidAI/lfm2.5-2.6b", require_gpu_only=False
+        )
+        events = [
+            {"message": {"content": '{"answer": "Use '}},
+            {"message": {"content": 'set(items).", "quote": "duplicates '}},
+            {
+                "message": {
+                    "content": 'removed", "sources": ["[1]"], "confidence": 0.9}'
+                }
+            },
+        ]
+        streamed: list[str] = []
+
+        with patch.object(client, "_post_json_stream", return_value=iter(events)):
+            result = client.chat(
+                [{"role": "user", "content": "hi"}],
+                json_mode=True,
+                on_token=streamed.append,
+            )
+
+        self.assertEqual(result.provider, "ollama")
+        self.assertEqual("".join(streamed), "Use set(items).")
+        self.assertEqual(json.loads(result.content)["sources"], ["[1]"])
 
 
 if __name__ == "__main__":

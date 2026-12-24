@@ -38,6 +38,7 @@ import os
 import re
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from openai import OpenAI
@@ -140,6 +141,80 @@ def select_best_installed_model(
     return min(sized, key=lambda item: item[0])[1]
 
 
+_ANSWER_KEY_RE = re.compile(r'"answer"\s*:\s*"')
+_JSON_SIMPLE_ESCAPES: dict[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+class JsonAnswerStreamExtractor:
+    """Incrementally extract readable `"answer"` text from a streamed JSON object.
+
+    Why this exists:
+    Ollama `format: "json"` enforces valid JSON syntax, so raw streamed chunks look
+    like `{"answer": "Convert the list...", "quote": "...", "sources": ["[1]"]}`.
+    Parsing the `"answer"` string incrementally lets the GUI stream tokens live to the
+    user while keeping `"quote"`, `"sources"`, and `"confidence"` hidden until Python
+    validates and resolves citations at the end.
+    """
+
+    def __init__(self) -> None:
+        self._state = "searching"  # "searching" -> "in_string" -> "done"
+        self._buf = ""
+        self._in_escape = False
+        self._unicode_buf: str | None = None
+
+    def feed(self, chunk: str) -> str:
+        if not chunk or self._state == "done":
+            return ""
+
+        if self._state == "searching":
+            self._buf += chunk
+            match = _ANSWER_KEY_RE.search(self._buf)
+            if match is None:
+                return ""
+            chunk = self._buf[match.end() :]
+            self._buf = ""
+            self._state = "in_string"
+
+        out: list[str] = []
+        for ch in chunk:
+            if self._unicode_buf is not None:
+                self._unicode_buf += ch
+                if len(self._unicode_buf) == 4:
+                    try:
+                        out.append(chr(int(self._unicode_buf, 16)))
+                    except ValueError:
+                        out.append("\\u" + self._unicode_buf)
+                    self._unicode_buf = None
+                continue
+
+            if self._in_escape:
+                self._in_escape = False
+                if ch == "u":
+                    self._unicode_buf = ""
+                else:
+                    out.append(_JSON_SIMPLE_ESCAPES.get(ch, ch))
+                continue
+
+            if ch == "\\":
+                self._in_escape = True
+                continue
+            if ch == '"':
+                self._state = "done"
+                break
+            out.append(ch)
+
+        return "".join(out)
+
+
 @dataclass(frozen=True)
 class LLMResult:
     """Response payload paired with which backend actually answered."""
@@ -237,6 +312,20 @@ class LocalFirstLLMClient:
         with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def _post_json_stream(self, path: str, payload: dict) -> Iterator[dict]:
+        """Yield parsed NDJSON events from Ollama's streaming `/api/chat` endpoint."""
+        req = urllib.request.Request(
+            f"{self.ollama_base_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line:
+                    yield json.loads(line)
+
     def _get_json(self, path: str) -> dict:
         req = urllib.request.Request(f"{self.ollama_base_url}{path}", method="GET")
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -273,6 +362,7 @@ class LocalFirstLLMClient:
         json_mode: bool = False,
         temperature: float = 0.0,
         num_predict: int = 2048,
+        on_token: Callable[[str], None] | None = None,
     ) -> str:
         # Why `num_predict` defaults to 2048 (not 150-512) and `temperature=0.0`:
         # `num_predict` is an upper bound; non-thinking models stop at EOS right after
@@ -283,9 +373,10 @@ class LocalFirstLLMClient:
         # Greedy decoding (`temperature=0.0`) prevents compact models from drifting
         # across identical runs when citing bracket labels.
         model_name = self.resolve_ollama_model()
+        streaming = on_token is not None
         payload: dict = {
             "model": model_name,
-            "stream": False,
+            "stream": streaming,
             "think": False,
             "messages": messages,
             "options": {
@@ -297,8 +388,21 @@ class LocalFirstLLMClient:
         if json_mode:
             payload["format"] = "json"
 
-        data = self._post_json("/api/chat", payload)
-        content = data.get("message", {}).get("content", "")
+        if streaming:
+            extractor = JsonAnswerStreamExtractor() if json_mode else None
+            parts: list[str] = []
+            for event in self._post_json_stream("/api/chat", payload):
+                delta = event.get("message", {}).get("content", "")
+                if delta:
+                    parts.append(delta)
+                    visible = extractor.feed(delta) if extractor is not None else delta
+                    if visible:
+                        on_token(visible)
+            content = "".join(parts)
+        else:
+            data = self._post_json("/api/chat", payload)
+            content = data.get("message", {}).get("content", "")
+
         if not content or not content.strip():
             raise RuntimeError("Ollama returned an empty response")
 
@@ -335,6 +439,7 @@ class LocalFirstLLMClient:
         json_mode: bool = False,
         prefer_local: bool = True,
         num_predict: int = 2048,
+        on_token: Callable[[str], None] | None = None,
     ) -> LLMResult:
         """Send chat messages using local Ollama first, falling back to OpenAI on error or CPU spill."""
         fallback_reason: str | None = None
@@ -343,7 +448,10 @@ class LocalFirstLLMClient:
             model_name = self.resolve_ollama_model()
             try:
                 content = self._call_ollama(
-                    messages, json_mode=json_mode, num_predict=num_predict
+                    messages,
+                    json_mode=json_mode,
+                    num_predict=num_predict,
+                    on_token=on_token,
                 )
                 return LLMResult(
                     content=content,

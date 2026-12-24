@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from pdf_rag.app import AIHelperApp
+from pdf_rag.llm_client import LLMResult
 
 
 class TestAppGrounding(unittest.TestCase):
@@ -55,6 +57,93 @@ class TestAppGrounding(unittest.TestCase):
         """Honest refusals with empty sources and empty quotes return no citations."""
         citations = self.app._resolve_sources([], self.parents, quote="")
         self.assertEqual(citations, [])
+
+    def test_build_retrieval_query_contextualizes_followups_only(self) -> None:
+        """Follow-ups prepend the prior question; standalone new questions stay untouched."""
+        history = [
+            ("How to remove duplicates from a list in Python?", "Convert it to a set.")
+        ]
+        self.assertEqual(
+            self.app._build_retrieval_query("Does it preserve order?", history),
+            "How to remove duplicates from a list in Python? Does it preserve order?",
+        )
+        self.assertEqual(
+            self.app._build_retrieval_query(
+                "How do Python decorators intercept function calls across modules?",
+                history,
+            ),
+            "How do Python decorators intercept function calls across modules?",
+        )
+
+    def test_unchecked_strict_docs_falls_back_to_general_llm_on_zero_confidence(
+        self,
+    ) -> None:
+        """Unchecking 'Documents only' answers from general LLM when PDFs lack the answer."""
+        output: list[str] = []
+        fallback_calls: list[str] = []
+
+        class FakeLLM:
+            def chat(self, messages, json_mode=True, on_token=None):
+                return LLMResult(
+                    content=json.dumps(
+                        {
+                            "answer": "The passages do not contain parquet info.",
+                            "quote": "",
+                            "sources": ["[1]"],
+                            "confidence": 0.0,
+                        }
+                    ),
+                    provider="ollama",
+                    model="fake",
+                )
+
+        self.app.llm_client = FakeLLM()
+        self.app.chat_history = []
+        self.app._append_text = output.append  # type: ignore[method-assign]
+        self.app._ui = lambda fn: fn()  # type: ignore[method-assign]
+        self.app.fetch_openai_answer = fallback_calls.append  # type: ignore[method-assign]
+
+        self.app.refine_with_openai(
+            "How to read a parquet file in pandas?",
+            self.parents[:1],
+            strict_docs=False,
+        )
+        self.assertEqual(fallback_calls, ["How to read a parquet file in pandas?"])
+        self.assertTrue(any("general LLM knowledge" in line for line in output))
+
+    def test_strict_docs_zero_confidence_clears_stray_sources(self) -> None:
+        """A 0% confidence refusal in Documents-only mode must print 'Sources: None cited'."""
+        output: list[str] = []
+
+        class FakeLLM:
+            def chat(self, messages, json_mode=True, on_token=None):
+                return LLMResult(
+                    content=json.dumps(
+                        {
+                            "answer": "The passages do not contain parquet info.",
+                            "quote": "",
+                            "sources": ["[1]"],
+                            "confidence": 0.0,
+                        }
+                    ),
+                    provider="ollama",
+                    model="fake",
+                )
+
+        self.app.llm_client = FakeLLM()
+        self.app.chat_history = []
+        self.app._append_text = output.append  # type: ignore[method-assign]
+        self.app._ui = lambda fn: fn()  # type: ignore[method-assign]
+
+        self.app.refine_with_openai(
+            "How to read a parquet file in pandas?",
+            self.parents[:1],
+            strict_docs=True,
+        )
+        joined = "".join(output)
+        self.assertIn("Sources: None cited", joined)
+        self.assertNotIn("The Quick Python Book.pdf", joined)
+        self.assertEqual(self.app.chat_history, [])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
 
 import numpy as np
@@ -228,6 +230,120 @@ class TestHybridSearchAndReranking(unittest.TestCase):
         )
         self.assertIn("duplicates are removed", ranked[0].get("matched_span", ""))
         self.assertNotIn("matched_span", strong)
+
+    def test_incremental_add_modify_and_delete_preserves_unchanged_vectors(
+        self,
+    ) -> None:
+        """Incremental updates embed only added/modified PDFs and drop deleted PDFs."""
+
+        class FakeEncoder:
+            def __init__(self) -> None:
+                self.encoded_calls: list[list[str]] = []
+
+            def encode(self, texts, batch_size=64, show_progress_bar=False):
+                self.encoded_calls.append(list(texts))
+                vecs = np.zeros((len(texts), 8), dtype=np.float32)
+                for idx, txt in enumerate(texts):
+                    # Deterministic unit-ish hash embedding per chunk text
+                    vecs[idx, idx % 8] = 1.0
+                    vecs[idx, 7] = float(len(txt) % 10) / 10.0
+                return vecs
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_a = os.path.join(tmpdir, "a.pdf")
+            pdf_b = os.path.join(tmpdir, "b.pdf")
+            pdf_c = os.path.join(tmpdir, "c.pdf")
+            for p, content in (
+                (pdf_a, b"alpha v1"),
+                (pdf_b, b"beta v1"),
+                (pdf_c, b"gamma v1"),
+            ):
+                with open(p, "wb") as fh:
+                    fh.write(content)
+
+            db = object.__new__(DatabaseBuilder)
+            db.index_dir = tmpdir
+            db.metadata_file = os.path.join(tmpdir, "metadata.json")
+            db.index_file = os.path.join(tmpdir, "index.faiss")
+            db.device = "cpu"
+            db.model = FakeEncoder()
+            db.bm25_index = BM25Index()
+            db.index = None
+            db.child_chunks = []
+            db.child_metadata = []
+            db.parent_store = {}
+
+            pages_initial = [
+                {
+                    "source": "a.pdf",
+                    "file_path": pdf_a,
+                    "page": 1,
+                    "text": "Alpha document content discussing hydraulic pumps and valves clearly.",
+                },
+                {
+                    "source": "b.pdf",
+                    "file_path": pdf_b,
+                    "page": 1,
+                    "text": "Beta document content discussing Python sets and unique items clearly.",
+                },
+            ]
+            db.build_embeddings(pages_initial, [pdf_a, pdf_b])
+            self.assertEqual(db.index.ntotal, 2)
+            db.model.encoded_calls.clear()
+
+            # 1. Pure append: add c.pdf only -> encodes only 1 chunk, keeps a & b
+            diff_add = db.diff_files([pdf_a, pdf_b, pdf_c])
+            self.assertFalse(diff_add["full_rebuild"])
+            self.assertEqual(diff_add["added"], [pdf_c])
+            self.assertEqual(set(diff_add["unchanged"]), {pdf_a, pdf_b})
+
+            pages_c = [
+                {
+                    "source": "c.pdf",
+                    "file_path": pdf_c,
+                    "page": 1,
+                    "text": "Gamma document content discussing pandas parquet files clearly.",
+                }
+            ]
+            stats_add = db.update_index_incrementally(
+                pages_c, [pdf_a, pdf_b, pdf_c], removed_paths=[], modified_paths=[]
+            )
+            self.assertEqual(stats_add["kept_children"], 2)
+            self.assertEqual(stats_add["added_children"], 1)
+            self.assertEqual(db.index.ntotal, 3)
+            self.assertEqual(len(db.model.encoded_calls), 1)
+            self.assertEqual(len(db.model.encoded_calls[0]), 1)
+            db.model.encoded_calls.clear()
+
+            # 2. Modify b.pdf and remove a.pdf -> encodes ONLY b.pdf, drops a.pdf, keeps c.pdf
+            with open(pdf_b, "wb") as fh:
+                fh.write(b"beta v2")
+            diff_mod = db.diff_files([pdf_b, pdf_c])
+            self.assertEqual(diff_mod["modified"], [pdf_b])
+            self.assertEqual(diff_mod["removed"], [pdf_a])
+            self.assertEqual(diff_mod["unchanged"], [pdf_c])
+
+            pages_b_v2 = [
+                {
+                    "source": "b.pdf",
+                    "file_path": pdf_b,
+                    "page": 1,
+                    "text": "Beta updated v2 document explaining frozenset immutability clearly.",
+                }
+            ]
+            stats_mod = db.update_index_incrementally(
+                pages_b_v2,
+                [pdf_b, pdf_c],
+                removed_paths=diff_mod["removed"],
+                modified_paths=diff_mod["modified"],
+            )
+            self.assertEqual(stats_mod["kept_children"], 1)
+            self.assertEqual(stats_mod["added_children"], 1)
+            self.assertEqual(db.index.ntotal, 2)
+            self.assertEqual(len(db.model.encoded_calls), 1)
+            self.assertIn("frozenset", db.model.encoded_calls[0][0])
+            sources = {m["source"] for m in db.child_metadata}
+            self.assertEqual(sources, {"b.pdf", "c.pdf"})
 
 
 if __name__ == "__main__":

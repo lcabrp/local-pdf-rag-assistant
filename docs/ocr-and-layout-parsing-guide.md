@@ -47,8 +47,9 @@ Running a vision Transformer at ~3–6 s/page across an 11-book digital textbook
 | **`full`** *(GUI checkbox: `Full OCR / Table Parse`)* | Rasterizes every page at `150 DPI` and runs `Nemotron-3.5-Parse`. | Smaller PDFs (5–30 pages) packed with bordered tables, multi-column layouts, or embedded diagrams. |
 | **`off`** | `PyMuPDF` text extraction only; never loads Nemotron weights. | Purely digital corpora or CPU-constrained environments. |
 
-### LaTeX Table Normalization (`latex_tabular_to_markdown`)
-`Nemotron-3.5-Parse` emits extracted tables as LaTeX `\begin{tabular}{...}...\end{tabular}` blocks (`\thead`, `&`, `\\`). `clean_nemotron_output()` in `src/pdf_rag/ocr_parser.py` strips bounding-box/class control tags (`<x_...>`, `<y_...>`, `<class_...>`) and converts every `\begin{tabular}` block into a **GitHub-Flavored Markdown table** (`| Col1 | Col2 |`), which tokenizes cleanly for BM25 keyword search and is immediately readable by compact local LLMs.
+### LaTeX Table Normalization & Line-Break De-Hyphenation
+- `clean_nemotron_output()` in `src/pdf_rag/ocr_parser.py` strips bounding-box/class control tags (`<x_...>`, `<y_...>`, `<class_...>`) and converts every `\begin{tabular}` block into a **GitHub-Flavored Markdown table** (`| Col1 | Col2 |`), which tokenizes cleanly for BM25 keyword search and is immediately readable by compact local LLMs.
+- `clean_extracted_text()` in `src/pdf_rag/document_handler.py` then repairs column-wrap hyphens (`mem-\nbership` $\to$ `membership`) using a strict letter-hyphen-newline-lowercase regex so broken prose words are restored for BM25 and embeddings without touching error codes (`E-409`), code blocks, or Markdown tables.
 
 ### Phase 1 VRAM Isolation (`Load -> Parse -> Unload`)
 ```text

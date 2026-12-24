@@ -27,14 +27,19 @@
    - **Documents only (refuse if not found)** defaults to `True` so the model refuses rather than guessing from general weights.
    - **Show retrieved passages** displays the exact retrieved snippets sent to the LLM so you can distinguish retrieval errors from generation errors.
    - Each passage highlights its highest-scoring MaxP `Key excerpt:` inside explicit `=== Passage [pos] === ... === End Passage [pos] ===` tags, and `_resolve_sources()` cross-checks any verbatim `"quote"` against the passages to fix miscounted bracket labels deterministically.
-7. **Hybrid Local OCR & Table Parsing (`nvidia/Nemotron-3.5-Parse`, 631M):**
+7. **Hybrid Local OCR, Table Parsing & De-Hyphenation (`nvidia/Nemotron-3.5-Parse`, 631M):**
    - Defaults to **`auto` OCR mode**: uses instant `PyMuPDF` extraction on digital pages and automatically invokes `Nemotron-3.5-Parse` (~1.44 GB peak VRAM) on scanned/image-only pages (`< 50` chars).
    - Optional **Full OCR / Table Parse** GUI checkbox runs Nemotron on every page and converts LaTeX `\begin{tabular}` output into Markdown pipe tables.
+   - Repairs split PDF line-break words (`mem-\nbership` $\to$ `membership`) via `clean_extracted_text()` while preserving error codes, code blocks, and Markdown tables.
    - Explicitly unloads OCR weights (`~0.009 GB` VRAM) before embeddings or Ollama run so **4 GB–8 GB** GPUs never collide.
-8. **Portable Hardware Acceleration (`CUDA` / `MPS` / `CPU`) & `QT_fp16` Quantization:**
+8. **Incremental Per-Document FAISS Updates (`QT_fp16`) & Portable Acceleration (`CUDA` / `MPS` / `CPU`):**
    - Automatically detects `cuda` (any NVIDIA GPU), `mps` (Apple Silicon), or `cpu`.
    - Uses `faiss.IndexScalarQuantizer(dimension, faiss.ScalarQuantizer.QT_fp16)` (`float16`, 2 bytes/dim), cutting `index/index.faiss` in half (`77.67 MB` $\to$ **`38.84 MB`** for 26.5k chunks).
-   - Checks MD5 file hashes *before* PyMuPDF parsing so unchanged folders skip PDF extraction and load immediately.
+   - Diffs MD5 hashes per file (`diff_files()`): unchanged folders load instantly, pure additions append directly, and modifications/deletions reconstruct unchanged `QT_fp16` vectors in RAM so only changed PDFs are parsed and re-embedded.
+9. **Non-Blocking Live Streaming & Multi-Turn Follow-Up Memory (`app.py`, `llm_client.py`):**
+   - Ingestion and Q&A run on background threads so the Tkinter UI stays responsive.
+   - `JsonAnswerStreamExtractor` streams readable `"answer"` tokens live from Ollama's JSON stream while keeping `"quote"`, `"sources"`, and `"confidence"` hidden until verified.
+   - Optional **Follow-up memory (multi-turn)** (default on, with **Clear History**) contextualizes short/pronoun follow-ups (e.g., *"Does it preserve order?"*) for retrieval without extra LLM calls.
 
 ---
 
@@ -115,8 +120,8 @@ uv run python -m unittest discover -s tests -v
 ```
 
 1. Click **Browse** and select a folder containing your PDFs (e.g., `data/pdfs/`).
-2. The app checks MD5 file hashes *first*. On unchanged folders it skips PyMuPDF parsing and loads the cached `index/` + in-memory BM25 index immediately; when files change it extracts pages (using `PyMuPDF` + automatic Nemotron OCR only on scanned/image pages), embeds, and saves `index/index.faiss` and `index/metadata.json`.
-3. Enter a question, toggle **Documents only**, **Show retrieved passages**, or **Expand query (Multi-Query)** as needed, and click **Get Answer**.
+2. The app diffs MD5 file hashes per PDF on a background thread: unchanged folders load instantly, added/modified/deleted PDFs update the `QT_fp16` index **incrementally** without re-embedding unchanged books, and scanned pages automatically use Nemotron OCR.
+3. Enter a question, toggle **Documents only**, **Show retrieved passages**, **Expand query (Multi-Query)**, or **Follow-up memory (multi-turn)** as needed, and click **Get Answer** to stream the response live (use **Clear History** to reset follow-up context).
 
 ### Example Local Output (15-PDF Corpus, 100% Local Ollama)
 

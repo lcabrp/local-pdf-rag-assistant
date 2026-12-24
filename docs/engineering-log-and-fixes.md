@@ -1,6 +1,6 @@
 # Engineering Log: What We Built, What Was Fixed, and Why
 
-This document records the architecture built so far in **`local-pdf-rag-assistant`**, the **12 concrete engineering issues** uncovered during real multi-book & GPU testing, and **why each fix was designed the way it was**.
+This document records the architecture built so far in **`local-pdf-rag-assistant`**, the **15 concrete engineering issues & upgrades** uncovered during real multi-book & GPU testing, and **why each change was designed the way it was**.
 
 ---
 
@@ -101,13 +101,34 @@ The repository evolved from a single-script dense FAISS + OpenAI prototype into 
   2. **Adaptive Context Budget & Score-Gap Pruning (`llm_client.py`, `database_builder.py`, `app.py`):** `recommended_max_parents()` trims compact models (`<= 3.5B`) from `4` passages to `3`, and `rerank_parent_contexts()` prunes weak trailing passages (`min_rerank_score=0.0`, `max_score_drop=3.0`) while keeping `#1` and attaching the winning MaxP `matched_span`.
   3. **Focused Prompting & Quote-Verified Citations (`app.py`, `llm_client.py`):** Switched `_call_ollama()` to greedy decoding (`temperature=0.0`), highlights `Key excerpt:` inside explicit `=== Passage [pos] === ... === End Passage [pos] ===` fences, requests a short verbatim `"quote"`, and cross-checks `_resolve_sources(..., quote=...)` so miscounted bracket labels are corrected deterministically against the retrieved text.
 
+### Improvement 13: PDF Line-Break De-Hyphenation (`clean_extracted_text`)
+- **Problem:** `PyMuPDF` preserves textbook column-wrap hyphens (e.g., `mem-\nbership`, `rem-\nedy`), splitting words across lines and breaking both BM25 exact-token matching and embedding subword tokenization.
+- **Change (`src/pdf_rag/document_handler.py`):** Added `clean_extracted_text()` using `_LINEBREAK_HYPHEN_RE = re.compile(r"([A-Za-z]+)-\r?\n([a-z]+)")` and applied it in both `extract_pages_from_pdf()` and `extract_text_from_pdf()`.
+- **Why this narrow regex:** Requiring letters before `-\n` and lowercase continuation after stitches broken prose words while leaving technical identifiers (`E-409`, `QT_fp16`), Python subtraction (`a -\nb`), and Markdown tables completely intact.
+
+### Improvement 14: Incremental Per-Document Add / Modify / Delete in Pure FAISS (`QT_fp16`)
+- **Problem:** Previously, adding, editing, or deleting 1 PDF inside a 15-PDF folder caused `has_changes()` to return `True` and re-parse + re-embed all 15 PDFs from scratch.
+- **Change (`src/pdf_rag/database_builder.py`, `src/pdf_rag/document_handler.py`, `src/pdf_rag/app.py`):**
+  - Attached `"file_path"` provenance to extracted page records and metadata entries (with basename fallback for older `schema_version=2` indices).
+  - Added `diff_files()` to partition PDFs into `added`, `modified`, `removed`, and `unchanged`.
+  - Added `update_index_incrementally()`: pure appends call `self.index.add()` directly; deletes/modifications reconstruct unchanged vectors in RAM via `self.index.reconstruct_n(0, self.index.ntotal)` (`QT_fp16` max abs error `~2.4e-4`), drop only the removed/modified file's rows, embed **only** changed pages, rebuild the lightweight FAISS container + in-memory `BM25Index`, and persist.
+- **Why `reconstruct_n()` instead of OpenSearch/Chroma:** Keeps the entire application zero-server and single-directory (`index/`), avoids re-embedding unchanged books, and finishes updates in milliseconds.
+
+### Improvement 15: Non-Blocking Tkinter Threads, JSON-Safe Live Streaming & Multi-Turn Follow-Up Memory
+- **Problem:** Running ingestion or LLM calls directly on Tkinter's UI thread froze the window until the full JSON reply finished, and single-turn queries couldn't resolve follow-ups like *"Does it preserve order?"*.
+- **Change (`src/pdf_rag/llm_client.py`, `src/pdf_rag/app.py`):**
+  - Added `JsonAnswerStreamExtractor` + `_post_json_stream()` + optional `on_token` callback on `chat()` / `_call_ollama()` to stream only the unescaped `"answer"` string value live while keeping `"quote"`, `"sources"`, and `"confidence"` hidden until JSON validation and quote verification finish.
+  - Moved `load_directory()` and `ask_question()` onto daemon `threading.Thread` workers with all Tkinter mutations marshaled safely through `self.root.after(0, ...)`.
+  - Added rolling 3-turn `chat_history` with a **Follow-up memory (multi-turn)** toggle (default `True`) and **Clear History** button. `_build_retrieval_query()` prepends the prior user question for short/pronoun follow-ups (zero extra LLM calls), and `refine_with_openai()` appends the last 2 turns as context while still requiring facts to come exclusively from retrieved passages.
+  - Fixed `strict_docs=False` so unchecking **Documents only** triggers streaming general-knowledge fallback whenever RAG returns `0%` confidence, while `0%` refusals always clear stray citations (`Sources: None cited`) and skip `chat_history`.
+
 ---
 
-## 3. Verified Baseline (12-PDF / 4,488-Page Index, RTX A4000 8 GB)
+## 3. Verified Baseline (15-PDF Index, RTX A4000 8 GB)
 
 - **Code Quality & Unit Tests:**
   - `ruff format src scripts tests` and `ruff check src scripts tests`: **0 issues**.
-  - `tests/` (`test_hybrid_and_rerank.py`, `test_llm_client.py`, `test_ocr_parser.py`): **13/13 passing**.
+  - `tests/` (`test_app_grounding.py`, `test_hybrid_and_rerank.py`, `test_llm_client.py`, `test_ocr_parser.py`): **27/27 passing**.
 - **Live End-to-End GUI / Pipeline Checks (`index/` with 7,936 parents & 33,864 children):**
   - **`hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M` (`4.90 GB` VRAM, Multi-Query ON):** Answered list deduplication accurately (`list(set(original_list))`) at **100% confidence**, citing **`The Quick Python Book.pdf, page 86`**.
   - **`LiquidAI/lfm2.5-2.6b` (`1.70 GB` VRAM, 4 GB-GPU-compatible, Multi-Query ON):**

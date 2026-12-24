@@ -125,23 +125,75 @@ class DatabaseBuilder:
                 return {}
         return {}
 
-    def has_changes(self, pdf_paths: list[str]) -> bool:
-        """Check if PDFs have changed, new files were added, or metadata schema upgraded."""
+    def diff_files(self, pdf_paths: list[str]) -> dict:
+        """Compare current PDF MD5 hashes against persisted metadata for incremental updates.
+
+        Why diff per file instead of a boolean `has_changes()`:
+        A single boolean forces a full folder re-parse and re-embed even when only 1 PDF
+        was added or deleted out of 15. Partitioning into `added`, `modified`, `removed`,
+        and `unchanged` lets ingestion parse and embed only the changed files.
+        """
+        if not os.path.exists(self.index_file):
+            return {
+                "full_rebuild": True,
+                "added": list(pdf_paths),
+                "modified": [],
+                "removed": [],
+                "unchanged": [],
+            }
+
         existing_metadata = self.load_metadata()
         if existing_metadata.get("schema_version") != 2:
-            return True
+            return {
+                "full_rebuild": True,
+                "added": list(pdf_paths),
+                "modified": [],
+                "removed": [],
+                "unchanged": [],
+            }
 
         existing_hashes = existing_metadata.get("files", {})
         if not existing_hashes:
-            return True
+            return {
+                "full_rebuild": True,
+                "added": list(pdf_paths),
+                "modified": [],
+                "removed": [],
+                "unchanged": [],
+            }
 
-        current_hashes = {}
+        current_hashes: dict[str, str] = {}
         for pdf in pdf_paths:
             file_hash = self.compute_hash(pdf)
             if file_hash:
                 current_hashes[pdf] = file_hash
 
-        return current_hashes != existing_hashes
+        added = [p for p in current_hashes if p not in existing_hashes]
+        modified = [
+            p
+            for p, h in current_hashes.items()
+            if p in existing_hashes and existing_hashes[p] != h
+        ]
+        unchanged = [
+            p
+            for p, h in current_hashes.items()
+            if p in existing_hashes and existing_hashes[p] == h
+        ]
+        removed = [p for p in existing_hashes if p not in current_hashes]
+        return {
+            "full_rebuild": False,
+            "added": added,
+            "modified": modified,
+            "removed": removed,
+            "unchanged": unchanged,
+        }
+
+    def has_changes(self, pdf_paths: list[str]) -> bool:
+        """Check if PDFs have changed, new files were added, or metadata schema upgraded."""
+        diff = self.diff_files(pdf_paths)
+        return bool(
+            diff["full_rebuild"] or diff["added"] or diff["modified"] or diff["removed"]
+        )
 
     def split_into_chunks(self, text: str, chunk_size: int = 250) -> list[str]:
         """Split text into word-boundary-safe child chunks for sharp embedding retrieval.
@@ -173,28 +225,29 @@ class DatabaseBuilder:
 
         return chunks
 
-    def build_embeddings(
+    def _chunk_pages(
         self,
         pages_or_texts: list[dict | str],
-        pdf_paths: list[str],
         parent_window_size: int = 1500,
         child_chunk_size: int = 250,
-    ) -> None:
-        """Build a Two-Tier RAG index (FAISS QT_fp16 + BM25) with page-level provenance."""
-        self.child_chunks = []
-        self.child_metadata = []
-        self.parent_store = {}
-
-        parent_id = 0
+        start_parent_id: int = 1,
+    ) -> tuple[dict[int, dict], list[str], list[dict]]:
+        """Split page records into Two-Tier parent windows and linked child chunks."""
+        parent_store: dict[int, dict] = {}
+        child_chunks: list[str] = []
+        child_metadata: list[dict] = []
+        parent_id = start_parent_id - 1
 
         for item in pages_or_texts:
             if isinstance(item, dict):
                 full_text = item.get("text", "")
                 source_name = item.get("source", "unknown")
+                file_path = item.get("file_path", "")
                 page_num = item.get("page", 1)
             elif isinstance(item, str):
                 full_text = item
                 source_name = "document"
+                file_path = ""
                 page_num = 1
             else:
                 continue
@@ -202,7 +255,7 @@ class DatabaseBuilder:
             if not full_text or not full_text.strip():
                 continue
 
-            # Step 1: Create overlapping Parent Windows (~1500 chars with 200-char overlap)
+            # Create overlapping Parent Windows (~1500 chars with 200-char overlap)
             # Why 200-char overlap: prevents sentences at the boundary of a long page
             # from being orphaned without their preceding context.
             step_size = max(parent_window_size - 200, 1)
@@ -217,13 +270,16 @@ class DatabaseBuilder:
                     continue
 
                 parent_id += 1
-                self.parent_store[parent_id] = {
+                parent_entry: dict = {
                     "text": clean_parent,
                     "source": source_name,
                     "page": page_num,
                 }
+                if file_path:
+                    parent_entry["file_path"] = file_path
+                parent_store[parent_id] = parent_entry
 
-                # Step 2: Create Child Chunks (~250 characters) linked to this Parent ID
+                # Create Child Chunks (~250 characters) linked to this Parent ID
                 children = self.split_into_chunks(
                     clean_parent, chunk_size=child_chunk_size
                 )
@@ -235,15 +291,33 @@ class DatabaseBuilder:
                     ):  # Skip trivial headers/footers/page numbers
                         continue
 
-                    self.child_chunks.append(clean_child)
-                    self.child_metadata.append(
-                        {
-                            "parent_id": parent_id,
-                            "source": source_name,
-                            "page": page_num,
-                            "char_len": len(clean_child),
-                        }
-                    )
+                    child_chunks.append(clean_child)
+                    meta_entry: dict = {
+                        "parent_id": parent_id,
+                        "source": source_name,
+                        "page": page_num,
+                        "char_len": len(clean_child),
+                    }
+                    if file_path:
+                        meta_entry["file_path"] = file_path
+                    child_metadata.append(meta_entry)
+
+        return parent_store, child_chunks, child_metadata
+
+    def build_embeddings(
+        self,
+        pages_or_texts: list[dict | str],
+        pdf_paths: list[str],
+        parent_window_size: int = 1500,
+        child_chunk_size: int = 250,
+    ) -> None:
+        """Build a Two-Tier RAG index (FAISS QT_fp16 + BM25) with page-level provenance."""
+        self.parent_store, self.child_chunks, self.child_metadata = self._chunk_pages(
+            pages_or_texts,
+            parent_window_size=parent_window_size,
+            child_chunk_size=child_chunk_size,
+            start_parent_id=1,
+        )
 
         if not self.child_chunks:
             print("⚠ No valid text chunks found to create embeddings.")
@@ -280,6 +354,148 @@ class DatabaseBuilder:
             print("✅ Two-Tier FAISS + BM25 index created successfully.")
         except Exception as e:  # noqa: BLE001
             print(f"⚠ Error creating FAISS index: {e}")
+
+    def update_index_incrementally(
+        self,
+        changed_pages: list[dict],
+        pdf_paths: list[str],
+        removed_paths: list[str] | None = None,
+        modified_paths: list[str] | None = None,
+        parent_window_size: int = 1500,
+        child_chunk_size: int = 250,
+    ) -> dict[str, int]:
+        """Add, modify, or delete documents without re-embedding unchanged PDFs.
+
+        Why `reconstruct_n()` on `QT_fp16` FAISS avoids full rebuilds:
+        `IndexScalarQuantizer(QT_fp16)` stores each 768-dim vector as lossless-enough
+        16-bit floats (max abs err ~2.4e-4). When a PDF is deleted or modified, we
+        reconstruct only the existing vectors in RAM, drop the removed file's rows,
+        encode *only* the new/modified PDF pages, and rebuild the lightweight FAISS
+        container in milliseconds—zero re-embedding of unchanged books and zero
+        external database server (like OpenSearch/Chroma).
+        """
+        if self.index is None and os.path.exists(self.index_file):
+            self.load_index()
+        if self.index is None:
+            self.build_embeddings(
+                changed_pages,
+                pdf_paths,
+                parent_window_size=parent_window_size,
+                child_chunk_size=child_chunk_size,
+            )
+            return {
+                "kept_children": 0,
+                "added_children": len(self.child_chunks),
+                "total_parents": len(self.parent_store),
+            }
+
+        drop_paths = set(removed_paths or []) | set(modified_paths or [])
+        drop_basenames = {os.path.basename(p) for p in drop_paths}
+
+        def _is_dropped(meta_entry: dict) -> bool:
+            entry_path = meta_entry.get("file_path")
+            if entry_path:
+                return entry_path in drop_paths
+            # Backward compatibility for schema_version=2 indices created before file_path
+            return str(meta_entry.get("source", "")) in drop_basenames
+
+        if not drop_paths:
+            kept_children_count = len(self.child_chunks)
+            start_pid = max(self.parent_store, default=0) + 1
+            new_parents, new_children, new_meta = self._chunk_pages(
+                changed_pages,
+                parent_window_size=parent_window_size,
+                child_chunk_size=child_chunk_size,
+                start_parent_id=start_pid,
+            )
+            if new_children:
+                new_emb = np.asarray(
+                    self.model.encode(
+                        new_children, batch_size=64, show_progress_bar=True
+                    ),
+                    dtype=np.float32,
+                )
+                self.index.add(new_emb)
+                self.parent_store.update(new_parents)
+                self.child_chunks.extend(new_children)
+                self.child_metadata.extend(new_meta)
+                self.bm25_index.build(self.child_chunks)
+
+            self.save_index()
+            self.save_metadata(pdf_paths)
+            return {
+                "kept_children": kept_children_count,
+                "added_children": len(new_children),
+                "total_parents": len(self.parent_store),
+            }
+
+        keep_indices = [
+            i for i, meta in enumerate(self.child_metadata) if not _is_dropped(meta)
+        ]
+        kept_chunks = [self.child_chunks[i] for i in keep_indices]
+        kept_meta = [self.child_metadata[i] for i in keep_indices]
+        kept_parent_ids = {m["parent_id"] for m in kept_meta}
+        kept_parents = {
+            pid: entry
+            for pid, entry in self.parent_store.items()
+            if pid in kept_parent_ids or not _is_dropped(entry)
+        }
+
+        kept_vecs: np.ndarray | None = None
+        if keep_indices and self.index.ntotal > 0:
+            all_vecs = self.index.reconstruct_n(0, self.index.ntotal)
+            kept_vecs = np.asarray(all_vecs[keep_indices], dtype=np.float32)
+
+        start_pid = max(kept_parents, default=0) + 1
+        new_parents, new_children, new_meta = self._chunk_pages(
+            changed_pages,
+            parent_window_size=parent_window_size,
+            child_chunk_size=child_chunk_size,
+            start_parent_id=start_pid,
+        )
+
+        new_vecs: np.ndarray | None = None
+        if new_children:
+            new_vecs = np.asarray(
+                self.model.encode(new_children, batch_size=64, show_progress_bar=True),
+                dtype=np.float32,
+            )
+
+        if kept_vecs is not None and new_vecs is not None:
+            combined_vecs = np.vstack([kept_vecs, new_vecs])
+        elif kept_vecs is not None:
+            combined_vecs = kept_vecs
+        elif new_vecs is not None:
+            combined_vecs = new_vecs
+        else:
+            combined_vecs = None
+
+        kept_parents.update(new_parents)
+        self.parent_store = kept_parents
+        self.child_chunks = kept_chunks + new_children
+        self.child_metadata = kept_meta + new_meta
+
+        if combined_vecs is not None and len(combined_vecs) > 0:
+            dimension = combined_vecs.shape[1]
+            self.index = faiss.IndexScalarQuantizer(
+                dimension, faiss.ScalarQuantizer.QT_fp16
+            )
+            self.index.train(combined_vecs)
+            self.index.add(combined_vecs)
+            self.bm25_index.build(self.child_chunks)
+            self.save_index()
+        else:
+            self.index = None
+            self.bm25_index.build([])
+            if os.path.exists(self.index_file):
+                os.remove(self.index_file)
+
+        self.save_metadata(pdf_paths)
+        return {
+            "kept_children": len(kept_chunks),
+            "added_children": len(new_children),
+            "total_parents": len(self.parent_store),
+        }
 
     def save_index(self) -> None:
         """Save FAISS index to disk if initialized."""

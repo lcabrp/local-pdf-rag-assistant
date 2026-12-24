@@ -10,7 +10,7 @@ from pathlib import Path
 import pymupdf
 from PIL import Image
 
-from pdf_rag.document_handler import DocumentHandler
+from pdf_rag.document_handler import DocumentHandler, clean_extracted_text
 from pdf_rag.ocr_parser import clean_nemotron_output, latex_tabular_to_markdown
 
 
@@ -138,6 +138,22 @@ class TestOCRParserAndDocumentHandler(unittest.TestCase):
 
             handler_full.release_ocr_resources()
             self.assertTrue(fake_full.unloaded)
+
+    def test_clean_extracted_text_joins_linebreak_hyphens_only(self) -> None:
+        """Joins split PDF words across line breaks while preserving codes and tables."""
+        raw = (
+            "Python sets check mem-\nbership and rem-\nedy duplicates.\r\n"
+            "Fault code E-409 uses QT_fp16.\n"
+            "a -\nb\n"
+            "| Col1 | Col2 |\n| --- | --- |\n| E-409 | OK |"
+        )
+        cleaned = clean_extracted_text(raw)
+        self.assertIn("membership", cleaned)
+        self.assertIn("remedy", cleaned)
+        self.assertIn("E-409", cleaned)
+        self.assertIn("QT_fp16", cleaned)
+        self.assertIn("a -\nb", cleaned)
+        self.assertIn("| E-409 | OK |", cleaned)
 
 
 if __name__ == "__main__":

@@ -16,12 +16,34 @@ pages that have fewer than `min_text_chars` (default 50) extracted characters
 from __future__ import annotations
 
 import os
+import re
 
 import pymupdf  # PyMuPDF for PDF text extraction
 
 from pdf_rag.ocr_parser import NemotronOCRParser
 
 VALID_OCR_MODES = frozenset({"off", "auto", "full"})
+
+# Match word fragments split across PDF line breaks (e.g. "mem-\nbership").
+# Intentionally requires letters before `-\n` and a lowercase continuation after so
+# compound technical codes ("E-409"), expressions ("a -\nb"), and Markdown tables
+# are left completely intact.
+_LINEBREAK_HYPHEN_RE = re.compile(r"([A-Za-z]+)-\r?\n([a-z]+)")
+
+
+def clean_extracted_text(text: str) -> str:
+    """Repair PDF line-break hyphenation without altering identifiers or layout.
+
+    Why we do this after extraction:
+    PDF text streams preserve column-wrap hyphens (e.g., "mem-\\nbership" or
+    "rem-\\nedy"). Leaving them split breaks both BM25 exact-token matching and
+    embedding subword tokenization. Joining only letter-hyphen-newline-lowercase
+    sequences recovers the true word while keeping error codes, code blocks, and
+    Markdown tables untouched.
+    """
+    if not text:
+        return ""
+    return _LINEBREAK_HYPHEN_RE.sub(r"\1\2", text).strip()
 
 
 class DocumentHandler:
@@ -93,7 +115,7 @@ class DocumentHandler:
             if not pdf_path.lower().endswith(".pdf"):
                 raise ValueError(f"Invalid file type: {pdf_path} is not a PDF")
             with pymupdf.open(pdf_path) as doc:
-                return " ".join(page.get_text() for page in doc)
+                return clean_extracted_text(" ".join(page.get_text() for page in doc))
         except (FileNotFoundError, ValueError, RuntimeError, OSError) as e:
             print(f"Error reading {pdf_path}: {e}")
             return ""
@@ -136,12 +158,14 @@ class DocumentHandler:
                             text = ocr_text
                             ocr_used_in_file += 1
 
-                    if text:
+                    cleaned_text = clean_extracted_text(text)
+                    if cleaned_text:
                         pages.append(
                             {
                                 "source": source_name,
+                                "file_path": pdf_path,
                                 "page": page_num,
-                                "text": text,
+                                "text": cleaned_text,
                             }
                         )
         except (FileNotFoundError, ValueError, RuntimeError, OSError) as e:
