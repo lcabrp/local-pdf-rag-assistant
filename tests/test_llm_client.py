@@ -174,7 +174,7 @@ class TestLocalFirstLLMClient(unittest.TestCase):
         )
 
     def test_is_compact_model_and_recommended_max_parents(self) -> None:
-        """Compact <=3.5B models get max_parents=3; 8B+ models get max_parents=4."""
+        """Compact <=3.5B models get max_parents=3; 8B+ models get max_parents=6."""
         self.assertTrue(is_compact_model("LiquidAI/lfm2.5-2.6b:latest"))
         self.assertTrue(is_compact_model("hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF"))
         self.assertFalse(is_compact_model("hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M"))
@@ -184,7 +184,7 @@ class TestLocalFirstLLMClient(unittest.TestCase):
             ollama_model="hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M"
         )
         self.assertEqual(client_compact.recommended_max_parents(), 3)
-        self.assertEqual(client_8b.recommended_max_parents(), 4)
+        self.assertEqual(client_8b.recommended_max_parents(), 6)
 
     def test_allows_cpu_execution_on_cpu_only_machine(self) -> None:
         """CPU-only laptops (no CUDA GPU) run local compact Liquid models without cloud fallback."""

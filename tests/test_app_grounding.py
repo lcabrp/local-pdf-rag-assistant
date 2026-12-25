@@ -145,6 +145,100 @@ class TestAppGrounding(unittest.TestCase):
         self.assertNotIn("The Quick Python Book.pdf", joined)
         self.assertEqual(self.app.chat_history, [])
 
+    def test_strict_docs_flags_unverified_memorized_answer_at_zero_confidence(
+        self,
+    ) -> None:
+        """If streaming leaks an unverified memorized reply with 0% confidence, flag it."""
+        output: list[str] = []
+
+        class FakeStreamingLLM:
+            def chat(self, messages, json_mode=True, on_token=None):
+                if on_token is not None:
+                    on_token("df[df['col'] == value]")
+                return LLMResult(
+                    content=json.dumps(
+                        {
+                            "answer": "df[df['col'] == value]",
+                            "quote": "",
+                            "sources": [],
+                            "confidence": 0.0,
+                        }
+                    ),
+                    provider="ollama",
+                    model="fake",
+                )
+
+        self.app.llm_client = FakeStreamingLLM()
+        self.app.chat_history = []
+        self.app._append_text = output.append  # type: ignore[method-assign]
+        self.app._ui = lambda fn: fn()  # type: ignore[method-assign]
+
+        self.app.refine_with_openai(
+            "How to filter a dataframe column by a value in Pandas?",
+            self.parents[:1],
+            strict_docs=True,
+        )
+        joined = "".join(output)
+        self.assertIn("Grounding check:", joined)
+        self.assertIn("Sources: None cited", joined)
+        self.assertEqual(self.app.chat_history, [])
+
+    def test_repeat_question_answer_cache_hits_and_skips_llm(self) -> None:
+        """Identical repeat queries replay the verified in-memory answer without re-running retrieval or Ollama."""
+        output: list[str] = []
+
+        class CountingLLM:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def resolve_ollama_model(self) -> str:
+                return "fake-8b"
+
+            def recommended_max_parents(self) -> int:
+                return 6
+
+            def chat(self, messages, json_mode=True, on_token=None):
+                self.calls += 1
+                return LLMResult(
+                    content=json.dumps(
+                        {
+                            "answer": "Convert the list to a set.",
+                            "quote": "When a sequence is made into a set",
+                            "sources": ["[1]"],
+                            "confidence": 0.95,
+                        }
+                    ),
+                    provider="ollama",
+                    model="fake-8b",
+                )
+
+        class FakeDB:
+            def __init__(self, parents) -> None:
+                self.parents = parents
+                self.calls = 0
+
+            def retrieve_for_query(self, *args, **kwargs):
+                self.calls += 1
+                return ["child"], self.parents
+
+        self.app.llm_client = CountingLLM()
+        self.app.db_builder = FakeDB(self.parents[:1])
+        self.app.chat_history = []
+        self.app._answer_cache = {}
+        self.app._index_revision = 1
+        self.app._append_text = output.append  # type: ignore[method-assign]
+        self.app._ui = lambda fn: fn()  # type: ignore[method-assign]
+        self.app._set_busy = lambda busy: None  # type: ignore[method-assign]
+
+        self.app._run_ask_question("remove duplicates", False, True, False, [])
+        self.app._run_ask_question("  Remove   Duplicates ", False, True, False, [])
+
+        self.assertEqual(self.app.llm_client.calls, 1)
+        self.assertEqual(self.app.db_builder.calls, 1)
+        joined = "".join(output)
+        self.assertIn("Answer (cached):", joined)
+        self.assertEqual(len(self.app.chat_history), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

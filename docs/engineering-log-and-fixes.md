@@ -122,13 +122,48 @@ The repository evolved from a single-script dense FAISS + OpenAI prototype into 
   - Added rolling 3-turn `chat_history` with a **Follow-up memory (multi-turn)** toggle (default `True`) and **Clear History** button. `_build_retrieval_query()` prepends the prior user question for short/pronoun follow-ups (zero extra LLM calls), and `refine_with_openai()` appends the last 2 turns as context while still requiring facts to come exclusively from retrieved passages.
   - Fixed `strict_docs=False` so unchecking **Documents only** triggers streaming general-knowledge fallback whenever RAG returns `0%` confidence, while `0%` refusals always clear stray citations (`Sources: None cited`) and skip `chat_history`.
 
+### Improvement 16: Modern CustomTkinter Desktop UI
+- **Problem:** Classic `tkinter` widgets (`tk.Button`, `tk.Entry`, `tk.Checkbutton`, `tk.Text`) without Windows HiDPI awareness looked dated (Windows 95/XP styling) and lacked Dark/Light theming.
+- **Change (`pyproject.toml`, `src/pdf_rag/app.py`):** Migrated the desktop GUI to **`CustomTkinter`** (`CTkFrame` rounded cards, `CTkEntry` with placeholder & `<Return>` submit, `CTkCheckBox`, `CTkProgressBar`, `CTkTextbox`, Dark/Light `CTkSegmentedButton`, native HiDPI scaling, and live folder status indicator) while keeping zero web-server overhead.
+
+### Improvement 17: Multi-Book Diversity Cap (`max_per_source=2`) & Mechanism-Focused Query Expansion
+- **Problem:** On `"How to filter a dataframe column by a value in Pandas?"`, `From_SQL_to_Pandas.pdf` p.5 (`Filter Rows`, `df[df['CustID']== 2]`) ranked **#11** in FAISS, yet repetitive `Coffee_Break_Pandas.pdf` puzzle boilerplate pushed it to hybrid rank **#21** (outside `rerank_candidates=15`) and filled all top-4 slots from a single book.
+- **Change (`src/pdf_rag/database_builder.py`, `src/pdf_rag/app.py`, `src/pdf_rag/llm_client.py`):**
+  - Widened retrieval in `app.py` from `50 -> 15` to **`60 -> 25`** and added a two-pass `max_per_source=2` diversity cap in `rerank_parent_contexts()` (Pass 1 ensures concise cheat sheets survive; Pass 2 backfills remaining slots so single-PDF folders are never starved).
+  - Updated `expand_query()` so Query 2 explicitly avoids repeating the question's main verb and names the underlying textbook term (e.g., `"boolean indexing"` for filtering rows).
+
+### Improvement 18: Stage-3 Pre-Rerank Diversity Cap & Original-Query-Only Reranking
+- **Problem:** After shrinking the corpus to 14 PDFs, `"How to filter a pandas DataFrame column by a value?"` still missed `From_SQL_to_Pandas.pdf` p.5 in both single-query and Multi-Query modes (even though incremental delete kept all 29,534 vectors intact and p.5 stayed `#11` in FAISS):
+  1. **Stage-3 candidate pool monopolization:** Post-rerank `max_per_source=2` only ran *after* reranking (`25 -> 4`). `Coffee_Break_Pandas.pdf` claimed **21 of 25** Hybrid RRF slots (and **13 of the top 13**), pushing `From_SQL_to_Pandas.pdf` p.5 to slot `#26`—one past `rerank_candidates=25`—so the Cross-Encoder never saw it.
+  2. **Multi-Query logit hijacking:** Passing `extra_queries` into `rerank_parent_contexts()` took an uncalibrated `max()` over raw MS-MARCO Cross-Encoder logits across queries. Short keyword expansions like `"pandas .loc indexing"` scored far higher on literal `.loc` pages (`Coffee_Break_Pandas.pdf` pp. 43, 60, 68, 69) than a natural-language question scored on the real answer, inflating `top_score` and causing `max_score_drop=3.0` to prune `From_SQL_to_Pandas.pdf` p.5 before `max_per_source=2` ran.
+- **Change (`src/pdf_rag/database_builder.py`, `src/pdf_rag/app.py`):**
+  - Added two-pass `candidate_max_per_source` pre-rerank diversity capping to `retrieve_parent_contexts()` and `retrieve_for_query()` (both single-query and Multi-Query round-robin pooling, with overflow backfill so single-PDF folders still fill the pool). Widened `app.py` to `candidate_k=80, rerank_candidates=30, candidate_max_per_source=8` (post-rerank `max_per_source=2`).
+  - Changed Stage 4 in `retrieve_for_query()` to pass `extra_queries=None` into `rerank_parent_contexts()`. Multi-Query still widens Stage 1–3 recall across vocabulary gaps, while the Cross-Encoder scores strictly against the user's original question—stopping tangential keyword expansions from hijacking `max_score_drop` and cutting Multi-Query GPU rerank work by ~3x.
+
+### Improvement 19: `BAAI/bge-reranker-base` Reranker Upgrade & 6-Passage Budget for 8B+ Models
+- **Problem:** On phrasing shifts such as `"How to filter a pandas dataframe column by an specific value?"`, the 22M-param prose reranker `cross-encoder/ms-marco-MiniLM-L-6-v2` favored surface-word matches (`"Select specific column"` p.3 at `1.60`, unrelated regex cleanup at `1.19`) over `From_SQL_to_Pandas.pdf` p.5 (`1.08`), pushing the right answer out of the top-4 cutoff by `0.11` logits.
+- **Change (`src/pdf_rag/database_builder.py`, `src/pdf_rag/llm_client.py`, `src/pdf_rag/app.py`, `tests/test_llm_client.py`):**
+  - Switched `DEFAULT_RERANKER_MODEL` to **`BAAI/bge-reranker-base`** (278M XLM-RoBERTa). Benchmarked on the 14-PDF corpus, it ranked `Pandas_Cheat_Sheet.pdf` p.1 at `#2` (`0.90`) and `From_SQL_to_Pandas.pdf` p.5 at `#5` (`0.59`) for `"specific value"`, `#1` (`0.95`) and `#4` (`0.76`) for `"value"`, kept `The Quick Python Book.pdf` pp. 49/86 in the top 4 (`0.96–0.99`) for deduplication, and dropped unrelated `parquet` noise to `0.06–0.08` (~600–880 ms on RTX A4000).
+  - Bumped `recommended_max_parents()` for 8B+ models from **`4` → `6`** (keeping compact `<=3.5B` models at `3`) and recalibrated `app.py`'s pruning thresholds for `bge-reranker-base`'s `[0.0, 1.0]` sigmoid scale (`min_rerank_score=0.25`, `max_score_drop=0.60`).
+
+### Improvement 20: Background Reranker Pre-Warm & In-Memory Repeat-Question Cache
+- **Change (`src/pdf_rag/database_builder.py`, `src/pdf_rag/app.py`, `tests/test_app_grounding.py`):**
+  - Added a `threading.Lock()` in `DatabaseBuilder._get_reranker()` and launched a daemon pre-warm thread right after folder ingestion finishes so the first question skips the `BAAI/bge-reranker-base` load pause without double-loading weights.
+  - Added a bounded in-memory repeat-question cache (`_MAX_ANSWER_CACHE = 64`, 0 bytes on disk) keyed on `(normalized_retrieval_query, index_revision, model_name, expand_query, strict_docs)`. Only verified answers (`confidence > 0.0` and cited sources) are cached, and the cache clears automatically whenever the index is rebuilt or incrementally updated.
+
+### Improvement 21: Full OCR Confirmation Prompt & Per-File Ingestion Progress
+- **Problem:** `Nemotron-3.5-Parse` was verified healthy (`5.28 s` on light pages, `21.54 s` on dense cheat sheets, `1.283 GB -> 0.010 GB` VRAM unload), yet checking **Full OCR** on a 23-PDF / `4,821`-page folder triggers ~7–28 hours of inference with zero per-file progress output.
+- **Change (`src/pdf_rag/app.py`):**
+  - Added a `messagebox.askyesno` confirmation prompt when **Full OCR** is checked on folders exceeding `100` pages, reporting exact PDF count, page count, and estimated GPU time (`~5–15 s/page`).
+  - Added per-file progress logging (`[i/N] Reading/OCR parsing ...`) and smooth progress-bar updates during both full builds and incremental updates.
+
 ---
 
 ## 3. Verified Baseline (15-PDF Index, RTX A4000 8 GB)
 
 - **Code Quality & Unit Tests:**
   - `ruff format src scripts tests` and `ruff check src scripts tests`: **0 issues**.
-  - `tests/` (`test_app_grounding.py`, `test_hybrid_and_rerank.py`, `test_llm_client.py`, `test_ocr_parser.py`): **27/27 passing**.
+  - `tests/` (`test_app_grounding.py`, `test_hybrid_and_rerank.py`, `test_llm_client.py`, `test_ocr_parser.py`): **32/32 passing**.
 - **Live End-to-End GUI / Pipeline Checks (`index/` with 7,936 parents & 33,864 children):**
   - **`hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M` (`4.90 GB` VRAM, Multi-Query ON):** Answered list deduplication accurately (`list(set(original_list))`) at **100% confidence**, citing **`The Quick Python Book.pdf, page 86`**.
   - **`LiquidAI/lfm2.5-2.6b` (`1.70 GB` VRAM, 4 GB-GPU-compatible, Multi-Query ON):**

@@ -8,7 +8,7 @@ This document records the architectural differences between **`local-pdf-rag-ass
 
 | Dimension | `pdf-rag-assistant` (Sibling) | `local-pdf-rag-assistant` (This Repo) |
 | :--- | :--- | :--- |
-| **UI / Entry Points** | Streamlit web UI (`app.py`) + CLI (`main.py`) | Tkinter desktop GUI (`src/pdf_rag/app.py`, `uv run pdf-rag`) |
+| **UI / Entry Points** | Streamlit web UI (`app.py`) + CLI (`main.py`) | CustomTkinter desktop GUI (`src/pdf_rag/app.py`, `uv run pdf-rag`) |
 | **PDF Extractor** | `pypdf` (`rag/pdf_loader.py`) | `pymupdf` + hybrid `auto`/`full` `Nemotron-3.5-Parse` OCR (`document_handler.py`, `ocr_parser.py`) |
 | **Embeddings** | OpenAI `text-embedding-3-small` API (`rag/ingest.py`) | Local `SentenceTransformer("all-mpnet-base-v2")` on CUDA/MPS/CPU |
 | **Vector Store** | ChromaDB persistent collection (`./chroma_db` via `chromadb.PersistentClient`) | FAISS `IndexScalarQuantizer(QT_fp16)` (`index/index.faiss`) + `index/metadata.json` |

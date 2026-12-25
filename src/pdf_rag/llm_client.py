@@ -293,8 +293,8 @@ class LocalFirstLLMClient:
         return self._resolved_ollama_model
 
     def recommended_max_parents(self) -> int:
-        """Keep compact <=3.5B models focused on top 3 passages; 8B+ models handle 4."""
-        return 3 if is_compact_model(self.resolve_ollama_model()) else 4
+        """Keep compact <=3.5B models focused on top 3 passages; 8B+ models handle 6."""
+        return 3 if is_compact_model(self.resolve_ollama_model()) else 6
 
     def _get_openai_client(self) -> OpenAI:
         """Lazily instantiate the OpenAI client only when cloud fallback is triggered."""
@@ -493,8 +493,9 @@ class LocalFirstLLMClient:
             f"Write {max_variants} short search queries to find the answer to the question "
             "below in technical documentation or textbooks:\n"
             "1. A different wording of the same question.\n"
-            "2. A keyword query naming the likely underlying data structure, function, "
-            "API, or textbook topic that solves it.\n\n"
+            "2. A keyword query naming the underlying technical concept, data structure, "
+            "API, or textbook section name (do NOT merely repeat the question's main verb "
+            "— e.g. 'boolean indexing' for filtering rows, 'set' for removing duplicates).\n\n"
             f"Question: {query}\n\n"
             'Reply with a single JSON object only: {"queries": ["query 1", "query 2"]}'
         )

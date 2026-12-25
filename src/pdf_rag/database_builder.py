@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 
 import faiss
 import numpy as np
@@ -35,7 +36,13 @@ from sentence_transformers import CrossEncoder, SentenceTransformer
 from pdf_rag.hybrid_search import BM25Index, reciprocal_rank_fusion
 
 DEFAULT_EMBEDDING_MODEL = "all-mpnet-base-v2"
-DEFAULT_RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+# Why BAAI/bge-reranker-base (278M, XLM-RoBERTa) over ms-marco-MiniLM-L-6-v2 (22M):
+# On code-heavy PDFs, MiniLM-L-6-v2 often favors surface prose matches (e.g., "Select
+# specific column") over actual code examples (e.g., `df[df['CustID'] == 2]`).
+# bge-reranker-base outputs calibrated [0.0, 1.0] scores and consistently ranks both
+# cheat-sheet boolean indexing and SQL-to-Pandas filtering examples in the top 5 while
+# keeping GPU rerank latency under ~0.7 s for 30 parents.
+DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-base"
 
 
 class DatabaseBuilder:
@@ -69,6 +76,7 @@ class DatabaseBuilder:
         self.reranker_model_name = reranker_model_name
         self.reranker: CrossEncoder | None = None
         self._reranker_load_failed: bool = False
+        self._reranker_lock = threading.Lock()
 
         self.index_dir = index_dir
         self.index: faiss.Index | None = None
@@ -590,54 +598,100 @@ class DatabaseBuilder:
         # Return shape (1, len(fused_ids)) to match FAISS's 2D index array convention
         return distances, np.asarray([fused_ids], dtype=np.int64)
 
-    def retrieve_parent_contexts(self, indices, max_parents: int = 3):
+    def retrieve_parent_contexts(
+        self,
+        indices,
+        max_parents: int = 3,
+        max_per_source: int | None = None,
+    ):
         """Stage 3: Map child chunk indices back to deduplicated parent contexts.
 
-        Why we deduplicate by `parent_id`:
+        Why we deduplicate by `parent_id` (and optionally cap `max_per_source`):
         A single 1,500-character parent passage typically spawns 5-7 child chunks.
         When a parent is highly relevant, multiple of its children will land in the top
         search results. Deduplicating by `parent_id` ensures we never send duplicate
-        copies of the same paragraph to the reranker or LLM.
+        copies of the same paragraph to the reranker or LLM. When `max_per_source` is
+        set, a two-pass cap stops a single repetitive workbook from monopolizing the
+        pre-rerank pool while backfilling from overflow for single-PDF folders.
         """
         if indices is None or len(indices) == 0 or len(indices[0]) == 0:
             return [], []
 
-        matched_children: list[str] = []
-        retrieved_parents: list[dict] = []
-        seen_parent_ids: set[int] = set()
+        if max_per_source is None or max_per_source <= 0:
+            matched_children: list[str] = []
+            retrieved_parents: list[dict] = []
+            seen_parent_ids: set[int] = set()
+
+            for idx in indices[0]:
+                if 0 <= idx < len(self.child_chunks):
+                    child_text = self.child_chunks[idx]
+                    matched_children.append(child_text)
+
+                    pid = self.child_metadata[idx].get("parent_id")
+                    if pid and pid in self.parent_store and pid not in seen_parent_ids:
+                        seen_parent_ids.add(pid)
+                        retrieved_parents.append(self.parent_store[pid])
+                        if len(retrieved_parents) >= max_parents:
+                            break
+
+            return matched_children, retrieved_parents
+
+        selected: list[tuple[str, dict]] = []
+        overflow: list[tuple[str, dict]] = []
+        seen_parent_ids = set()
+        source_counts: dict[str, int] = {}
 
         for idx in indices[0]:
-            if 0 <= idx < len(self.child_chunks):
-                child_text = self.child_chunks[idx]
-                matched_children.append(child_text)
+            if not (0 <= idx < len(self.child_chunks)):
+                continue
+            pid = self.child_metadata[idx].get("parent_id")
+            if not (pid and pid in self.parent_store and pid not in seen_parent_ids):
+                continue
+            seen_parent_ids.add(pid)
+            parent = self.parent_store[pid]
+            child_text = self.child_chunks[idx]
+            source_key = (
+                str(parent.get("source", "")).strip().lower()
+                if isinstance(parent, dict)
+                else ""
+            )
+            if source_counts.get(source_key, 0) < max_per_source:
+                source_counts[source_key] = source_counts.get(source_key, 0) + 1
+                selected.append((child_text, parent))
+                if len(selected) >= max_parents:
+                    break
+            else:
+                overflow.append((child_text, parent))
 
-                pid = self.child_metadata[idx].get("parent_id")
-                if pid and pid in self.parent_store and pid not in seen_parent_ids:
-                    seen_parent_ids.add(pid)
-                    retrieved_parents.append(self.parent_store[pid])
-                    if len(retrieved_parents) >= max_parents:
-                        break
+        if len(selected) < max_parents:
+            selected.extend(overflow[: max_parents - len(selected)])
 
-        return matched_children, retrieved_parents
+        return [c for c, _p in selected], [p for _c, p in selected]
 
     def _get_reranker(self) -> CrossEncoder | None:
-        """Lazily initialize the Cross-Encoder reranker on first use, degrading gracefully if unavailable."""
+        """Lazily initialize the Cross-Encoder reranker on first use (thread-safe), degrading gracefully."""
         if not self.reranker_model_name or self._reranker_load_failed:
             return None
         if self.reranker is None:
-            try:
-                print(
-                    f"🎯 Loading Cross-Encoder reranker ({self.reranker_model_name}) on {self.device.upper()}..."
-                )
-                self.reranker = CrossEncoder(
-                    self.reranker_model_name, device=self.device
-                )
-            except Exception as e:  # noqa: BLE001
-                print(
-                    f"⚠ Cross-Encoder unavailable ({e}); falling back to Hybrid RRF order."
-                )
-                self._reranker_load_failed = True
-                return None
+            lock = getattr(self, "_reranker_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._reranker_lock = lock
+            with lock:
+                if self.reranker is None and not self._reranker_load_failed:
+                    try:
+                        print(
+                            f"🎯 Loading Cross-Encoder reranker ({self.reranker_model_name}) on {self.device.upper()}..."
+                        )
+                        self.reranker = CrossEncoder(
+                            self.reranker_model_name, device=self.device
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        print(
+                            f"⚠ Cross-Encoder unavailable ({e}); falling back to Hybrid RRF order."
+                        )
+                        self._reranker_load_failed = True
+                        return None
         return self.reranker
 
     def _split_parent_for_rerank(
@@ -668,6 +722,7 @@ class DatabaseBuilder:
         extra_queries: list[str] | None = None,
         min_score: float | None = None,
         max_score_drop: float | None = None,
+        max_per_source: int | None = None,
     ) -> list[dict]:
         """Stage 4: Re-score candidate parents via MaxP (Max-Passage / Max-Child) Cross-Encoder reranking.
 
@@ -681,11 +736,10 @@ class DatabaseBuilder:
            reference pages keep sharp positive logits instead of being diluted by
            surrounding examples, while the LLM still receives the full 1,500-char parent
            and its highest-scoring `matched_span`.
-        3. Faster GPU attention, Multi-Query max-scoring & score-gap pruning: Self-attention
-           scales as $O(L^2)$, so batching short ~250-char spans is faster on GPU than full
-           parents. Taking `max` over all `[query, *extra_queries]` x `spans` preserves
-           concept matches, while optional `min_score` / `max_score_drop` thresholds prune
-           weak trailing distractors so compact local LLMs stay focused.
+        3. Multi-book diversity & score-gap pruning: Optional `min_score` / `max_score_drop`
+           thresholds prune weak trailing distractors, while `max_per_source` prevents a
+           single repetitive workbook from crowding out concise cheat sheets (with a
+           second pass backfilling remaining slots so single-PDF folders are never starved).
         """
         if not parent_contexts:
             return []
@@ -735,7 +789,7 @@ class DatabaseBuilder:
                 reverse=True,
             )
             top_score = scored[0][0]
-            selected: list[dict] = []
+            eligible: list[tuple[dict, str]] = []
             for rank, (score, span, parent) in enumerate(scored):
                 if rank > 0:
                     if min_score is not None and score < min_score:
@@ -751,9 +805,35 @@ class DatabaseBuilder:
                     if isinstance(parent, dict) and span
                     else parent
                 )
-                selected.append(item)
-                if len(selected) >= max_parents:
-                    break
+                source_key = (
+                    str(parent.get("source", "")).strip().lower()
+                    if isinstance(parent, dict)
+                    else ""
+                )
+                eligible.append((item, source_key))
+
+            if max_per_source is None or max_per_source <= 0:
+                return [item for item, _src in eligible[:max_parents]]
+
+            # Two-pass diversity cap:
+            # Pass 1 caps any single repetitive PDF (e.g., a 100-puzzle workbook) at
+            # `max_per_source` slots so concise cheat sheets reach the LLM.
+            # Pass 2 backfills remaining slots from overflow so single-PDF folders
+            # keep full context.
+            selected: list[dict] = []
+            overflow: list[dict] = []
+            source_counts: dict[str, int] = {}
+            for item, source_key in eligible:
+                if source_counts.get(source_key, 0) < max_per_source:
+                    source_counts[source_key] = source_counts.get(source_key, 0) + 1
+                    selected.append(item)
+                    if len(selected) >= max_parents:
+                        break
+                else:
+                    overflow.append(item)
+
+            if len(selected) < max_parents:
+                selected.extend(overflow[: max_parents - len(selected)])
             return selected
         except Exception as e:  # noqa: BLE001
             print(f"⚠ Error during Cross-Encoder reranking ({e}); using RRF order.")
@@ -768,6 +848,8 @@ class DatabaseBuilder:
         extra_queries: list[str] | None = None,
         min_rerank_score: float | None = None,
         max_score_drop: float | None = None,
+        max_per_source: int | None = None,
+        candidate_max_per_source: int | None = None,
     ) -> tuple[list[str], list[dict]]:
         """Execute the full 4-stage retrieval pipeline: Hybrid (FAISS + BM25 + RRF) -> Parent Expansion -> Cross-Encoder Rerank.
 
@@ -779,6 +861,10 @@ class DatabaseBuilder:
             extra_queries: Optional LLM-generated alternative queries for Multi-Query Expansion.
             min_rerank_score: Optional minimum Cross-Encoder logit required for trailing passages.
             max_score_drop: Optional maximum logit drop below `#1` allowed for trailing passages.
+            max_per_source: Optional post-rerank cap per PDF filename (backfilled if fewer sources exist).
+            candidate_max_per_source: Optional Stage-3 pre-rerank cap per PDF filename so repetitive
+                workbooks cannot push concise references out before the Cross-Encoder sees them
+                (backfilled from overflow so single-PDF folders are never starved).
 
         Returns:
             Tuple of `(matched_children, top_reranked_parents)`.
@@ -793,10 +879,23 @@ class DatabaseBuilder:
             # Cross-Encoder ever sees it. Interleaving each query's top unique parents
             # round-robin guarantees the Cross-Encoder evaluates every query's best hits.
             per_query_parents: list[list[tuple[str, dict]]] = []
+            pool_depth = max(candidate_k, target_parents)
+            # Why cap each query's front-of-line order at candidate_max_per_source // 2:
+            # With Pass-2 backfill intact, this stops both (a) a repetitive book from
+            # burying concise references deep in Query 0's list and (b) an expanded query
+            # from consuming all `candidate_max_per_source` slots of a book before Query 0's
+            # own top hits from that book are reached by round-robin.
+            per_query_source_cap = (
+                max(2, candidate_max_per_source // 2)
+                if candidate_max_per_source is not None and candidate_max_per_source > 0
+                else None
+            )
             for q in [query, *extra_queries]:
                 _dist, q_indices = self.hybrid_search_index(q, candidate_k=candidate_k)
                 q_children, q_parents = self.retrieve_parent_contexts(
-                    q_indices, max_parents=target_parents
+                    q_indices,
+                    max_parents=pool_depth,
+                    max_per_source=per_query_source_cap,
                 )
                 pairs: list[tuple[str, dict]] = []
                 # retrieve_parent_contexts records matched children in lockstep until
@@ -811,10 +910,14 @@ class DatabaseBuilder:
             if not per_query_parents:
                 return [], []
 
-            matched_children: list[str] = []
-            candidate_parents: list[dict] = []
+            selected_pairs: list[tuple[str, dict]] = []
+            overflow_pairs: list[tuple[str, dict]] = []
             seen_keys: set[tuple[str, int, str]] = set()
+            source_counts: dict[str, int] = {}
             max_depth = max(len(plist) for plist in per_query_parents)
+            enforce_cap = (
+                candidate_max_per_source is not None and candidate_max_per_source > 0
+            )
             for rank in range(max_depth):
                 for plist in per_query_parents:
                     if rank >= len(plist):
@@ -825,14 +928,37 @@ class DatabaseBuilder:
                         int(parent.get("page", 0)),
                         str(parent.get("text", ""))[:80],
                     )
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        matched_children.append(child_txt)
-                        candidate_parents.append(parent)
-                        if len(candidate_parents) >= target_parents:
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    if not enforce_cap:
+                        selected_pairs.append((child_txt, parent))
+                        if len(selected_pairs) >= target_parents:
                             break
-                if len(candidate_parents) >= target_parents:
+                        continue
+                    source_key = (
+                        str(parent.get("source", "")).strip().lower()
+                        if isinstance(parent, dict)
+                        else ""
+                    )
+                    if (
+                        source_counts.get(source_key, 0) < candidate_max_per_source  # type: ignore[operator]
+                    ):
+                        source_counts[source_key] = source_counts.get(source_key, 0) + 1
+                        selected_pairs.append((child_txt, parent))
+                        if len(selected_pairs) >= target_parents:
+                            break
+                    else:
+                        overflow_pairs.append((child_txt, parent))
+                if len(selected_pairs) >= target_parents:
                     break
+
+            if len(selected_pairs) < target_parents:
+                selected_pairs.extend(
+                    overflow_pairs[: target_parents - len(selected_pairs)]
+                )
+            matched_children = [c for c, _p in selected_pairs]
+            candidate_parents = [p for _c, p in selected_pairs]
         else:
             _distances, fused_indices = self.hybrid_search_index(
                 query, candidate_k=candidate_k
@@ -847,6 +973,7 @@ class DatabaseBuilder:
             matched_children, candidate_parents = self.retrieve_parent_contexts(
                 fused_indices,
                 max_parents=target_parents,
+                max_per_source=candidate_max_per_source,
             )
 
         if not candidate_parents:
@@ -857,12 +984,21 @@ class DatabaseBuilder:
             rerank_kwargs["min_score"] = min_rerank_score
         if max_score_drop is not None:
             rerank_kwargs["max_score_drop"] = max_score_drop
+        if max_per_source is not None:
+            rerank_kwargs["max_per_source"] = max_per_source
 
+        # Why rerank strictly against the original `query` instead of `extra_queries`:
+        # Multi-Query widens Stage 1-3 recall across vocabulary gaps, while raw MS-MARCO
+        # Cross-Encoder logits are uncalibrated across different queries. Short keyword
+        # expansions (e.g., "pandas .loc indexing") score far higher on literal `.loc`
+        # pages than a natural-language question scores on the real answer, inflating
+        # `top_score`, causing `max_score_drop` to prune the true answer, and wasting
+        # ~3x GPU rerank work.
         top_parents = self.rerank_parent_contexts(
             query,
             candidate_parents,
             max_parents=max_parents,
-            extra_queries=extra_queries,
+            extra_queries=None,
             **rerank_kwargs,
         )
         return matched_children, top_parents

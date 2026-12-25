@@ -345,6 +345,211 @@ class TestHybridSearchAndReranking(unittest.TestCase):
             sources = {m["source"] for m in db.child_metadata}
             self.assertEqual(sources, {"b.pdf", "c.pdf"})
 
+    def test_rerank_max_per_source_prevents_single_book_crowding_and_falls_back(
+        self,
+    ) -> None:
+        """Diversity cap limits repetitive books to max_per_source and backfills single-PDF folders."""
+        db = object.__new__(DatabaseBuilder)
+
+        class FakeScoreReranker:
+            def predict(self, pairs, show_progress_bar=False):
+                scores = []
+                for _q, span in pairs:
+                    for tag, val in (
+                        ("s10", 10.0),
+                        ("s9", 9.0),
+                        ("s8", 8.0),
+                        ("s7", 7.0),
+                        ("s6", 6.0),
+                        ("s5", 5.0),
+                    ):
+                        if tag in span:
+                            scores.append(val)
+                            break
+                    else:
+                        scores.append(0.0)
+                return scores
+
+        db.reranker_model_name = "fake"
+        db._reranker_load_failed = False
+        db._get_reranker = lambda: FakeScoreReranker()  # type: ignore[method-assign]
+
+        multi_book = [
+            {"source": "book_a.pdf", "page": 1, "text": "s10 filler passage text"},
+            {"source": "book_a.pdf", "page": 2, "text": "s9 filler passage text"},
+            {"source": "book_a.pdf", "page": 3, "text": "s8 filler passage text"},
+            {"source": "book_a.pdf", "page": 4, "text": "s7 filler passage text"},
+            {
+                "source": "sql_to_pandas.pdf",
+                "page": 5,
+                "text": "s6 filter rows example",
+            },
+            {"source": "cheat_sheet.pdf", "page": 1, "text": "s5 cheat sheet snippet"},
+        ]
+        ranked_multi = db.rerank_parent_contexts(
+            "filter rows",
+            multi_book,
+            max_parents=4,
+            max_per_source=2,
+        )
+        self.assertEqual(
+            [(p["source"], p["page"]) for p in ranked_multi],
+            [
+                ("book_a.pdf", 1),
+                ("book_a.pdf", 2),
+                ("sql_to_pandas.pdf", 5),
+                ("cheat_sheet.pdf", 1),
+            ],
+        )
+
+        # Single-PDF fallback: Pass 2 must still fill all 4 slots from the only book
+        single_book = [
+            {"source": "only_book.pdf", "page": 1, "text": "s10 filler text"},
+            {"source": "only_book.pdf", "page": 2, "text": "s9 filler text"},
+            {"source": "only_book.pdf", "page": 3, "text": "s8 filler text"},
+            {"source": "only_book.pdf", "page": 4, "text": "s7 filler text"},
+        ]
+        ranked_single = db.rerank_parent_contexts(
+            "filter rows",
+            single_book,
+            max_parents=4,
+            max_per_source=2,
+        )
+        self.assertEqual(len(ranked_single), 4)
+
+    def test_retrieve_for_query_candidate_max_per_source_prevents_stage3_crowding(
+        self,
+    ) -> None:
+        """Stage-3 candidate diversity cap lets concise references reach the reranker while backfilling single-PDF folders."""
+        db = object.__new__(DatabaseBuilder)
+        db.parent_store = {
+            i: {
+                "source": "book_a.pdf",
+                "page": i,
+                "text": f"repetitive workbook puzzle {i}",
+            }
+            for i in range(1, 11)
+        }
+        db.parent_store[11] = {
+            "source": "concise_ref.pdf",
+            "page": 5,
+            "text": "Filter rows using boolean indexing df[df['col'] == val]",
+        }
+        db.child_chunks = [p["text"] for p in db.parent_store.values()]
+        db.child_metadata = [{"parent_id": pid} for pid in db.parent_store]
+
+        def fake_hybrid(query: str, candidate_k: int = 80):
+            # book_a.pdf occupies ranks 0..9; concise_ref.pdf p.5 sits at rank 10
+            return None, np.asarray([list(range(11))], dtype=np.int64)
+
+        seen_single: list[dict] = []
+        seen_multi: list[dict] = []
+
+        db.hybrid_search_index = fake_hybrid  # type: ignore[method-assign]
+        db.rerank_parent_contexts = (  # type: ignore[method-assign]
+            lambda query, parents, max_parents=3, extra_queries=None, **kw: (
+                seen_single.extend(parents) or parents[:max_parents]
+            )
+        )
+        db.retrieve_for_query(
+            "filter dataframe column",
+            candidate_k=20,
+            rerank_candidates=5,
+            max_parents=3,
+            candidate_max_per_source=2,
+        )
+        self.assertIn(
+            ("concise_ref.pdf", 5),
+            [(p["source"], p["page"]) for p in seen_single],
+        )
+
+        db.rerank_parent_contexts = (  # type: ignore[method-assign]
+            lambda query, parents, max_parents=3, extra_queries=None, **kw: (
+                seen_multi.extend(parents) or parents[:max_parents]
+            )
+        )
+        db.retrieve_for_query(
+            "filter dataframe column",
+            candidate_k=20,
+            rerank_candidates=5,
+            max_parents=3,
+            extra_queries=["select rows matching condition"],
+            candidate_max_per_source=2,
+        )
+        self.assertIn(
+            ("concise_ref.pdf", 5),
+            [(p["source"], p["page"]) for p in seen_multi],
+        )
+
+        # Single-PDF fallback: Pass 2 must still fill all 5 rerank_candidates slots
+        db_single = object.__new__(DatabaseBuilder)
+        db_single.parent_store = {
+            i: {"source": "only_book.pdf", "page": i, "text": f"only book page {i}"}
+            for i in range(1, 8)
+        }
+        db_single.child_chunks = [p["text"] for p in db_single.parent_store.values()]
+        db_single.child_metadata = [
+            {"parent_id": pid} for pid in db_single.parent_store
+        ]
+        db_single.hybrid_search_index = (  # type: ignore[method-assign]
+            lambda query, candidate_k=20: (
+                None,
+                np.asarray([list(range(7))], dtype=np.int64),
+            )
+        )
+        seen_only: list[dict] = []
+        db_single.rerank_parent_contexts = (  # type: ignore[method-assign]
+            lambda query, parents, max_parents=3, extra_queries=None, **kw: (
+                seen_only.extend(parents) or parents[:max_parents]
+            )
+        )
+        db_single.retrieve_for_query(
+            "filter dataframe column",
+            candidate_k=20,
+            rerank_candidates=5,
+            max_parents=3,
+            candidate_max_per_source=2,
+        )
+        self.assertEqual(len(seen_only), 5)
+
+    def test_retrieve_for_query_reranks_against_original_query_only(self) -> None:
+        """Multi-Query widens Stage 1-3 recall, while Stage 4 reranks strictly on the original question."""
+        db = object.__new__(DatabaseBuilder)
+        db.parent_store = {
+            1: {"source": "ref.pdf", "page": 1, "text": "filter rows by value"},
+            2: {"source": "ref.pdf", "page": 2, "text": "loc label indexing"},
+        }
+        db.child_chunks = [p["text"] for p in db.parent_store.values()]
+        db.child_metadata = [{"parent_id": pid} for pid in db.parent_store]
+
+        hybrid_queries: list[str] = []
+
+        def fake_hybrid(query: str, candidate_k: int = 20):
+            hybrid_queries.append(query)
+            if ".loc" in query:
+                return None, np.asarray([[1, 0]], dtype=np.int64)
+            return None, np.asarray([[0, 1]], dtype=np.int64)
+
+        rerank_calls: list[tuple[str, list[str] | None]] = []
+
+        def fake_rerank(query, parent_contexts, max_parents=3, extra_queries=None):
+            rerank_calls.append((query, extra_queries))
+            return parent_contexts[:max_parents]
+
+        db.hybrid_search_index = fake_hybrid  # type: ignore[method-assign]
+        db.rerank_parent_contexts = fake_rerank  # type: ignore[method-assign]
+
+        db.retrieve_for_query(
+            "filter column",
+            candidate_k=10,
+            rerank_candidates=5,
+            max_parents=2,
+            extra_queries=["pandas .loc indexing"],
+        )
+
+        self.assertEqual(hybrid_queries, ["filter column", "pandas .loc indexing"])
+        self.assertEqual(rerank_calls, [("filter column", None)])
+
 
 if __name__ == "__main__":
     unittest.main()

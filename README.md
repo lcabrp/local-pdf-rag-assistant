@@ -36,8 +36,9 @@
    - Automatically detects `cuda` (any NVIDIA GPU), `mps` (Apple Silicon), or `cpu`.
    - Uses `faiss.IndexScalarQuantizer(dimension, faiss.ScalarQuantizer.QT_fp16)` (`float16`, 2 bytes/dim), cutting `index/index.faiss` in half (`77.67 MB` $\to$ **`38.84 MB`** for 26.5k chunks).
    - Diffs MD5 hashes per file (`diff_files()`): unchanged folders load instantly, pure additions append directly, and modifications/deletions reconstruct unchanged `QT_fp16` vectors in RAM so only changed PDFs are parsed and re-embedded.
-9. **Non-Blocking Live Streaming & Multi-Turn Follow-Up Memory (`app.py`, `llm_client.py`):**
-   - Ingestion and Q&A run on background threads so the Tkinter UI stays responsive.
+9. **Modern CustomTkinter Desktop UI, Non-Blocking Streaming & Multi-Turn Memory (`app.py`, `llm_client.py`):**
+   - Uses `CustomTkinter` rounded card layouts, native HiDPI scaling, Dark/Light theme switcher, and `<Enter>` submit—with no web server or browser required.
+   - Ingestion and Q&A run on background threads so the UI stays responsive.
    - `JsonAnswerStreamExtractor` streams readable `"answer"` tokens live from Ollama's JSON stream while keeping `"quote"`, `"sources"`, and `"confidence"` hidden until verified.
    - Optional **Follow-up memory (multi-turn)** (default on, with **Clear History**) contextualizes short/pronoun follow-ups (e.g., *"Does it preserve order?"*) for retrieval without extra LLM calls.
 
@@ -70,7 +71,7 @@ The application operates in two distinct phases: **Phase 1: Ingestion** (run onc
 
 
 ========================= PHASE 2: QUERYING (Per User Question) ============================
-1. User Enters Question in Tkinter GUI (app.py)
+1. User Enters Question in CustomTkinter Desktop GUI (app.py)
       │
       ▼ [Optional: Expand query (Multi-Query) -> expand_query() generates 2 synonym/concept queries]
       ├─► [Stage 1A - Dense Search]: PyTorch SentenceTransformer ("all-mpnet-base-v2") + FAISS (Top 50)
@@ -153,7 +154,7 @@ local-pdf-rag-assistant/
 ├── src/
 │   └── pdf_rag/                # Core installable package
 │       ├── __init__.py
-│       ├── app.py              # Tkinter desktop GUI, prompt builder, and source resolver
+│       ├── app.py              # CustomTkinter desktop GUI, prompt builder, and source resolver
 │       ├── database_builder.py # Two-Tier chunker, FAISS + BM25 hybrid retriever, and Cross-Encoder reranker
 │       ├── document_handler.py # PyMuPDF scanner & hybrid PyMuPDF/Nemotron-3.5-Parse extractor
 │       ├── hybrid_search.py    # Inverted-index Okapi BM25 and Reciprocal Rank Fusion (RRF)
